@@ -10,7 +10,7 @@ import { LocalChange, LocalChangeType } from '../types';
 import { SyncStateManager } from './syncState';
 import { logger } from '../utils/logger';
 import { SYNC_CONFIG } from '../constants';
-import { shouldSyncVaultPath } from '../utils/pathUtils';
+import { isInHiddenTopLevelFolder, isVaultRelativePath, shouldSyncVaultPath } from '../utils/pathUtils';
 
 import { timerApi } from '../utils/timerApi';
 
@@ -81,7 +81,7 @@ export class EventManager {
 	}
 
 	private shouldIgnoreEvent(path: string): boolean {
-		if (!this.shouldSyncPath(path)) return true;
+		if (!isVaultRelativePath(path) || !this.shouldSyncPath(path)) return true;
 
 		// In pull-only mode, ignore all local changes (don't queue for upload)
 		if (this.isPullOnlyMode()) {
@@ -199,6 +199,7 @@ export class EventManager {
 	 * Manually add a dirty file (e.g., after conflict resolution)
 	 */
 	addDirtyFile(path: string, type: 'modify' | 'create'): void {
+		if (!isVaultRelativePath(path)) return;
 		const changeType = type === 'create' ? LocalChangeType.CREATE : LocalChangeType.MODIFY;
 		this.queueChange({ path, type: changeType });
 	}
@@ -223,6 +224,8 @@ export class EventManager {
 	 */
 	requeueChanges(changes: LocalChange[]): void {
 		for (const change of changes) {
+			if (!isVaultRelativePath(change.path) ||
+				(change.oldPath !== undefined && !isVaultRelativePath(change.oldPath))) continue;
 			if (!this.getQueuedPath(change.path)) {
 				this.queueChange(change);
 			}
@@ -300,6 +303,7 @@ export class EventManager {
 
 		this.eventRefs.push(
 			this.app.vault.on('rename', (file, oldPath) => {
+				if (!isVaultRelativePath(oldPath)) return;
 				if (file instanceof TFile && !this.shouldIgnoreEvent(file.path)) {
 					logger.debug(`Vault rename event: ${oldPath} → ${file.path}`);
 					// A rename of a file we still believe is new is just the user
@@ -352,8 +356,10 @@ export class EventManager {
 			(this.app.vault as Events).on('raw', (...args: unknown[]) => {
 				const path = args[0];
 				if (typeof path !== 'string') return;
-				if (!path.startsWith(configPrefix)) return;
-				if (!this.shouldSyncPath(path)) return;
+				// Config files and files in hidden folders (e.g. an opted-in
+				// `.claude`) are not TFiles. shouldSyncPath decides which
+				// hidden folders this device actually syncs.
+				if (!path.startsWith(configPrefix) && !isInHiddenTopLevelFolder(path)) return;
 				if (this.shouldIgnoreEvent(path)) return;
 				// Ignore raw events until the first sync completes — Obsidian
 				// rewrites config files on startup with new mtimes.

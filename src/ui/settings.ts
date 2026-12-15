@@ -26,6 +26,7 @@ import { FolderBrowserModal, FolderSelection } from './folderBrowserModal';
 import type { SyncStatusInfo } from '../main';
 import { SyncStatus } from './statusBar';
 import { t } from '../i18n';
+import type { AdditionalSyncFolderValidation } from '../utils/pathUtils';
 
 const CONFLICT_RESOLUTION_VALUES = Object.values(ConflictResolutionStrategy);
 const NOTIFICATION_LEVEL_VALUES: readonly PluginSettings['notificationLevel'][] = [
@@ -56,6 +57,8 @@ interface OneDrivePlugin extends Plugin {
 	onCssSnippetSyncChanged(enabled: boolean): Promise<void>;
 	onBookmarkSyncChanged(enabled: boolean): Promise<void>;
 	onSyncAllHiddenFilesChanged(enabled: boolean): Promise<void>;
+	onAdditionalSyncFoldersChanged(folders: string[]): Promise<AdditionalSyncFolderValidation>;
+	onExcludedSyncFoldersChanged(folders: string[]): Promise<AdditionalSyncFolderValidation>;
 	resetSyncToken(): Promise<void>;
 	reconcileFromCloud(): Promise<void>;
 	reconcileToCloud(): Promise<void>;
@@ -77,6 +80,7 @@ interface OneDrivePlugin extends Plugin {
 	invalidateCredentialsForIdentityChange(): Promise<void>;
 	normalizeIdentitySettings(): void;
 	loadConnectedUser(): Promise<boolean>;
+	isConnected(): boolean;
 }
 
 /**
@@ -148,7 +152,7 @@ export class OneDriveSettingTab extends PluginSettingTab {
 				visible: () =>
 					this.plugin.settings.accessMode === OneDriveAccessMode.FULL_ACCESS ||
 					(this.plugin.settings.accessMode === OneDriveAccessMode.APP_FOLDER &&
-						!!this.plugin.settings.connectedUser),
+						this.plugin.isConnected()),
 				items: [
 					{
 						name: t('settings.syncFolder.remoteFolder'),
@@ -165,7 +169,7 @@ export class OneDriveSettingTab extends PluginSettingTab {
 						}),
 						visible: () =>
 							this.plugin.settings.accessMode === OneDriveAccessMode.APP_FOLDER &&
-							!!this.plugin.settings.connectedUser,
+							this.plugin.isConnected(),
 						render: (setting) => {
 							this.renderVaultSubfolderSetting(setting);
 						},
@@ -178,7 +182,7 @@ export class OneDriveSettingTab extends PluginSettingTab {
 							progress: t('settings.sync.status.noProgress'),
 							conflicts: t('settings.sync.status.noConflicts'),
 						}),
-						visible: () => !!this.plugin.settings.connectedUser,
+						visible: () => this.plugin.isConnected(),
 						render: (setting) => {
 							this.renderSyncStatusSetting(setting);
 						},
@@ -309,6 +313,20 @@ export class OneDriveSettingTab extends PluginSettingTab {
 						control: {
 							type: 'toggle',
 							key: 'bookmarks',
+						},
+					},
+					{
+						name: t('settings.sync.additionalFolders.name'),
+						desc: t('settings.sync.additionalFolders.desc'),
+						render: (setting) => {
+							this.renderFolderListSetting(setting, 'additionalFolders');
+						},
+					},
+					{
+						name: t('settings.sync.excludedFolders.name'),
+						desc: t('settings.sync.excludedFolders.desc'),
+						render: (setting) => {
+							this.renderFolderListSetting(setting, 'excludedFolders');
 						},
 					},
 					{
@@ -562,13 +580,7 @@ export class OneDriveSettingTab extends PluginSettingTab {
 		// If the display name hasn't been loaded yet (it's fetched in the
 		// background after startup via loadConnectedUser()), kick it off and
 		// re-render once it arrives so the user sees their account.
-		if (this.plugin.settings.connectedUser === undefined) {
-			void this.plugin.loadConnectedUser().then((updated: boolean) => {
-				if (updated) {
-					this.renderSettings();
-				}
-			});
-		}
+		this.requestConnectedUser();
 		this.renderSettings();
 	}
 
@@ -598,6 +610,37 @@ export class OneDriveSettingTab extends PluginSettingTab {
 		};
 	}
 
+	/**
+	 * The account's display name comes from GET /me, fetched in the background
+	 * and allowed to fail (#208). While connected without it, ask again (the
+	 * plugin shares one in-flight request) and re-render once it arrives.
+	 */
+	private requestConnectedUser(): void {
+		if (this.plugin.settings.connectedUser || !this.plugin.isConnected()) {
+			return;
+		}
+		void this.plugin.loadConnectedUser().then((updated: boolean) => {
+			if (updated) {
+				this.refreshSettingsUi();
+			}
+		});
+	}
+
+	/** Description for the connection status row. */
+	private connectionStatusDesc(): string {
+		if (!this.plugin.isConnected()) {
+			return t('settings.auth.connectionStatus.notConnected');
+		}
+		const user = this.plugin.settings.connectedUser;
+		if (user) {
+			return t('settings.auth.connectionStatus.connectedAs', {
+				displayName: user.displayName,
+				userPrincipalName: user.userPrincipalName,
+			});
+		}
+		return t('settings.auth.connectionStatus.connectedAccountUnknown');
+	}
+
 	private refreshSettingsUi(): void {
 		if (this.supportsDeclarativeSettings()) {
 			(this as { update(): void }).update();
@@ -624,7 +667,7 @@ export class OneDriveSettingTab extends PluginSettingTab {
 	}
 
 	private renderAccountTypeSetting(setting: Setting): void {
-		const isConnected = !!this.plugin.settings.connectedUser;
+		const isConnected = this.plugin.isConnected();
 		const desc = isConnected
 			? t('settings.auth.accountType.desc') + t('settings.auth.accountType.reconnectRequired')
 			: t('settings.auth.accountType.desc');
@@ -653,7 +696,7 @@ export class OneDriveSettingTab extends PluginSettingTab {
 	}
 
 	private renderTenantIdSetting(setting: Setting): void {
-		const isConnected = !!this.plugin.settings.connectedUser;
+		const isConnected = this.plugin.isConnected();
 		const desc = isConnected
 			? t('settings.auth.accountType.tenantIdDesc') + t('settings.auth.accountType.reconnectRequired')
 			: t('settings.auth.accountType.tenantIdDesc');
@@ -698,7 +741,7 @@ export class OneDriveSettingTab extends PluginSettingTab {
 	}
 
 	private renderAccessModeSetting(setting: Setting): void {
-		const isConnected = !!this.plugin.settings.connectedUser;
+		const isConnected = this.plugin.isConnected();
 		const appFolderAllowed = this.isAppFolderAllowed();
 		const modeDesc =
 			this.plugin.settings.accessMode === OneDriveAccessMode.FULL_ACCESS
@@ -730,14 +773,10 @@ export class OneDriveSettingTab extends PluginSettingTab {
 	private renderConnectionStatusSetting(setting: Setting): void {
 		setting.setName(t('settings.auth.connectionStatus.name'));
 
-		if (this.plugin.settings.connectedUser) {
-			setting.setDesc(
-				t('settings.auth.connectionStatus.connectedAs', {
-					displayName: this.plugin.settings.connectedUser.displayName,
-					userPrincipalName: this.plugin.settings.connectedUser.userPrincipalName,
-				})
-			);
+		this.requestConnectedUser();
+		setting.setDesc(this.connectionStatusDesc());
 
+		if (this.plugin.isConnected()) {
 			setting.addButton((button) =>
 				button.setButtonText(t('settings.auth.connectionStatus.disconnect')).onClick(async () => {
 					await this.plugin.disconnect();
@@ -747,7 +786,6 @@ export class OneDriveSettingTab extends PluginSettingTab {
 			return;
 		}
 
-		setting.setDesc(t('settings.auth.connectionStatus.notConnected'));
 		setting.addButton((button) =>
 			button
 				.setButtonText(t('settings.auth.connectionStatus.connect'))
@@ -771,7 +809,7 @@ export class OneDriveSettingTab extends PluginSettingTab {
 	}
 
 	private renderRemoteFolderSetting(setting: Setting): void {
-		const isConnected = !!this.plugin.settings.connectedUser;
+		const isConnected = this.plugin.isConnected();
 		if (!isConnected) {
 			setting
 				.setName(t('settings.syncFolder.remoteFolder'))
@@ -878,7 +916,7 @@ export class OneDriveSettingTab extends PluginSettingTab {
 	}
 
 	private renderSyncStatusSetting(setting: Setting): void {
-		const isConnected = !!this.plugin.settings.connectedUser;
+		const isConnected = this.plugin.isConnected();
 		const syncStatus = this.plugin.getSyncStatusInfo();
 		const statusText = this.getSyncStatusText(syncStatus.status);
 		const lastSyncText = syncStatus.lastSyncTime
@@ -1058,14 +1096,9 @@ export class OneDriveSettingTab extends PluginSettingTab {
 			t('settings.auth.connectionStatus.name')
 		);
 
-		if (this.plugin.settings.connectedUser) {
-			statusSetting.setDesc(
-				t('settings.auth.connectionStatus.connectedAs', {
-					displayName: this.plugin.settings.connectedUser.displayName,
-					userPrincipalName: this.plugin.settings.connectedUser.userPrincipalName,
-				})
-			);
+		statusSetting.setDesc(this.connectionStatusDesc());
 
+		if (this.plugin.isConnected()) {
 			// Disconnect button
 				statusSetting.addButton((button) =>
 					button.setButtonText(t('settings.auth.connectionStatus.disconnect')).onClick(async () => {
@@ -1074,8 +1107,6 @@ export class OneDriveSettingTab extends PluginSettingTab {
 					})
 				);
 		} else {
-			statusSetting.setDesc(t('settings.auth.connectionStatus.notConnected'));
-
 			// Connect button
 			statusSetting.addButton((button) =>
 				button
@@ -1104,7 +1135,7 @@ export class OneDriveSettingTab extends PluginSettingTab {
 	 * Display sync folder section (for full access mode and app folder mode)
 	 */
 	private displaySyncFolderSection(containerEl: HTMLElement): void {
-		const isConnected = !!this.plugin.settings.connectedUser;
+		const isConnected = this.plugin.isConnected();
 		const accessMode = this.plugin.settings.accessMode;
 
 		if (accessMode === OneDriveAccessMode.FULL_ACCESS) {
@@ -1375,6 +1406,19 @@ export class OneDriveSettingTab extends PluginSettingTab {
 				})
 			);
 
+		this.renderFolderListSetting(
+			new Setting(containerEl)
+				.setName(t('settings.sync.additionalFolders.name'))
+				.setDesc(t('settings.sync.additionalFolders.desc')),
+			'additionalFolders'
+		);
+		this.renderFolderListSetting(
+			new Setting(containerEl)
+				.setName(t('settings.sync.excludedFolders.name'))
+				.setDesc(t('settings.sync.excludedFolders.desc')),
+			'excludedFolders'
+		);
+
 		new Setting(containerEl)
 			.setName(t('settings.sync.allHiddenFiles.name'))
 			.setDesc(t('settings.sync.allHiddenFiles.desc', { configDir }))
@@ -1385,8 +1429,50 @@ export class OneDriveSettingTab extends PluginSettingTab {
 			);
 	}
 
+	/** Saves the folder list if the textarea holds unsaved edits. */
+	private readonly commitFolderLists: Partial<Record<'additionalFolders' | 'excludedFolders', () => Promise<void>>> = {};
+
+	override hide(): void {
+		// Closing the tab can remove the focused textarea without a blur.
+		for (const commit of Object.values(this.commitFolderLists)) void commit();
+		super.hide();
+	}
+
+	private renderFolderListSetting(setting: Setting, kind: 'additionalFolders' | 'excludedFolders'): void {
+		const isExcluded = kind === 'excludedFolders';
+		setting.addTextArea((text) => {
+			const current = isExcluded ? this.plugin.settings.excludedSyncFolders : this.plugin.settings.additionalSyncFolders;
+			text
+				.setPlaceholder(t(`settings.sync.${kind}.placeholder`))
+				.setValue(Array.isArray(current) ? current.join('\n') : '');
+			let committed = text.getValue();
+			// Commit after editing so a partially typed path cannot affect a sync.
+			const commit = async () => {
+				const value = text.getValue();
+				if (value === committed) return;
+				committed = value;
+				const folders = value.split(/\r?\n/);
+				const result = isExcluded
+					? await this.plugin.onExcludedSyncFoldersChanged(folders)
+					: await this.plugin.onAdditionalSyncFoldersChanged(folders);
+				if (result.rejected.length > 0) {
+					new Notice(
+						t(`settings.sync.${kind}.rejected`, {
+							folders: result.rejected.map((r) => r.folder).join(', '),
+						})
+					);
+				}
+				if (text.getValue() !== value) return;
+				committed = result.folders.join('\n');
+				text.setValue(committed);
+			};
+			this.commitFolderLists[kind] = commit;
+			text.inputEl.addEventListener('blur', () => void commit());
+		});
+	}
+
 	private displaySyncStatus(containerEl: HTMLElement): void {
-		const isConnected = !!this.plugin.settings.connectedUser;
+		const isConnected = this.plugin.isConnected();
 		const syncStatus = this.plugin.getSyncStatusInfo();
 		const statusText = this.getSyncStatusText(syncStatus.status);
 		const lastSyncText = syncStatus.lastSyncTime

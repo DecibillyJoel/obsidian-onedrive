@@ -37,6 +37,8 @@ const mocks = vi.hoisted(() => {
 	};
 
 	const syncEngine = {
+		reconcileFromCloud: vi.fn(),
+		reconcileToCloud: vi.fn(),
 		performSync: vi.fn().mockResolvedValue(undefined),
 		pullPluginUpdates: vi.fn().mockResolvedValue({
 			updated: [],
@@ -306,14 +308,39 @@ describe('OneDriveSyncPlugin', () => {
 		expect(plugin.settings.conflictResolution).toBe(DEFAULT_SETTINGS.conflictResolution);
 	});
 
-	it('loadSettings sets appFolderSubpathConfirmed for existing connected app-folder users', async () => {
-		(plugin as any).loadData = vi.fn().mockResolvedValue({
+	it('normalizes stored exclusions and uses them for this device’s sync scope', async () => {
+		vi.mocked(plugin.loadData).mockResolvedValue({
+			excludedSyncFolders: [' PDFs/ ', 'PDFs', '', 'Attachments\\Books', 'Attachments//Books/', '.', './PDFs',
+				'PDFs/../Notes', 'PDFs/./Notes', '/absolute', 'C:\\absolute', '\\\\server\\share', 42],
+		});
+		await plugin.loadSettings();
+
+		expect(plugin.getDeviceSyncFilter().excludeFolders).toEqual(['PDFs', 'Attachments/Books']);
+		expect(plugin.shouldSyncPath('PDFs/2026/a.pdf')).toBe(false);
+		expect(plugin.shouldSyncPath('PDFs-old/a.pdf')).toBe(true);
+	});
+
+	it('defaults malformed stored exclusions to an empty list', async () => {
+		vi.mocked(plugin.loadData).mockResolvedValue({ excludedSyncFolders: 'PDFs' });
+		await plugin.loadSettings();
+		expect(plugin.getDeviceSyncFilter().excludeFolders).toEqual([]);
+	});
+
+	it('saves normalized exclusions and returns rejected paths to the settings UI', async () => {
+		await plugin.onload();
+		vi.mocked(plugin.saveData).mockClear();
+		const validation = await plugin.onExcludedSyncFoldersChanged([' PDFs/ ', '/absolute', 'PDFs']);
+
+		expect(validation).toEqual({ folders: ['PDFs'], rejected: [{ folder: '/absolute', reason: 'invalid' }] });
+		expect(plugin.saveData).toHaveBeenCalledWith(expect.objectContaining({ excludedSyncFolders: ['PDFs'] }));
+		await plugin.onExcludedSyncFoldersChanged(['PDFs']);
+		expect(plugin.saveData).toHaveBeenCalledTimes(1);
+	});
+
+	it('loadSettings preserves a saved App Folder subpath through the confirmation migration', async () => {
+		vi.mocked(plugin.loadData).mockResolvedValue({
 			accessMode: OneDriveAccessMode.APP_FOLDER,
-			connectedUser: {
-				id: '1',
-				displayName: 'Test User',
-				userPrincipalName: 'test@test.com',
-			},
+			appFolderSubpath: 'Vault',
 		});
 
 		await plugin.loadSettings();
@@ -397,6 +424,32 @@ describe('OneDriveSyncPlugin', () => {
 		// No auth provider built against a fallback authority
 		expect(mocks.OneDriveAuthProvider).not.toHaveBeenCalled();
 	});
+
+	it.each(['reconcileFromCloud', 'reconcileToCloud'] as const)(
+		'%s skips persistence on cancel and saves after completion',
+		async (reconcile) => {
+			mocks.tokenStorage.hasTokens.mockReturnValue(true);
+			(plugin as any).loadData.mockResolvedValue({
+				accessMode: OneDriveAccessMode.FULL_ACCESS,
+				remotePath: '/Vault',
+			});
+			await plugin.onload();
+			const saveSettings = vi.spyOn(plugin, 'saveSettings');
+			const before = structuredClone(plugin.settings);
+
+			mocks.syncEngine[reconcile].mockResolvedValueOnce('cancelled');
+			await plugin[reconcile]();
+
+			expect(mocks.syncEngine[reconcile]).toHaveBeenCalledTimes(1);
+			expect(saveSettings).not.toHaveBeenCalled();
+			expect(plugin.settings).toEqual(before);
+
+			mocks.syncEngine[reconcile].mockResolvedValueOnce('completed');
+			await plugin[reconcile]();
+
+			expect(saveSettings).toHaveBeenCalledTimes(1);
+		}
+	);
 
 	it('saveSettings persists sync state data (tokens stored in SecretStorage)', async () => {
 		const savedState = { lastSyncTime: 123, fileStates: [['note.md', { path: 'note.md' }]] };
@@ -693,6 +746,190 @@ describe('OneDriveSyncPlugin', () => {
 		await plugin.authenticate();
 
 		expect(mocks.deviceCodeClient.authenticate).toHaveBeenCalled();
+	});
+
+	describe('when GET /me fails after sign-in (#208)', () => {
+		const graph502 = () =>
+			Object.assign(new Error('Failed to get user info: '), { statusCode: 502, code: 'UnknownError' });
+
+		const signIn = async () => {
+			(plugin as any).loadData = vi.fn().mockResolvedValue({
+				accessMode: OneDriveAccessMode.APP_FOLDER,
+			});
+			await plugin.onload();
+			mocks.deviceCodeClient.authenticate.mockResolvedValue({
+				access_token: 'at',
+				refresh_token: 'rt',
+				expires_in: 3600,
+				token_type: 'Bearer',
+				scope: 'x',
+			});
+			// Tokens are stored by authenticate(); from then on the plugin has them.
+			mocks.tokenStorage.setTokens.mockImplementationOnce(() => {
+				mocks.tokenStorage.hasTokens.mockReturnValue(true);
+			});
+			await plugin.authenticate();
+		};
+
+		it('still reports the account as connected so the sync folder can be chosen', async () => {
+			mocks.oneDriveClient.getUserInfo.mockRejectedValue(graph502());
+
+			await signIn();
+			await plugin.loadConnectedUser();
+
+			expect(plugin.settings.connectedUser).toBeUndefined();
+			expect(plugin.isConnected()).toBe(true);
+			expect(mocks.SyncEngine).toHaveBeenCalled();
+		});
+
+		it('lets app-folder sync run once the folder is confirmed, without user info', async () => {
+			mocks.oneDriveClient.getUserInfo.mockRejectedValue(graph502());
+			await signIn();
+
+			await plugin.onAppFolderSubpathChanged('');
+			mocks.eventManager.triggerManualSync.mockClear();
+			await plugin.triggerManualSync();
+
+			expect(plugin.settings.connectedUser).toBeUndefined();
+			expect(mocks.eventManager.triggerManualSync).toHaveBeenCalled();
+		});
+
+		it('fetches user info again on a later request and caches it', async () => {
+			mocks.oneDriveClient.getUserInfo.mockRejectedValue(graph502());
+			await signIn();
+			await plugin.loadConnectedUser();
+			expect(plugin.settings.connectedUser).toBeUndefined();
+
+			mocks.oneDriveClient.getUserInfo.mockResolvedValue({
+				id: '1',
+				displayName: 'Test User',
+				userPrincipalName: 'test@test.com',
+			});
+			await expect(plugin.loadConnectedUser()).resolves.toBe(true);
+
+			expect(plugin.settings.connectedUser?.displayName).toBe('Test User');
+		});
+
+		it('replaces a stale cached user with the newly signed-in account', async () => {
+			(plugin as any).loadData = vi.fn().mockResolvedValue({
+				connectedUser: { id: 'old', displayName: 'Old User', userPrincipalName: 'old@test.com' },
+			});
+			await plugin.onload();
+			mocks.deviceCodeClient.authenticate.mockResolvedValue({
+				access_token: 'at',
+				refresh_token: 'rt',
+				expires_in: 3600,
+				token_type: 'Bearer',
+				scope: 'x',
+			});
+			mocks.tokenStorage.setTokens.mockImplementationOnce(() => {
+				mocks.tokenStorage.hasTokens.mockReturnValue(true);
+			});
+
+			await plugin.authenticate();
+			await plugin.loadConnectedUser();
+
+			expect(plugin.settings.connectedUser?.displayName).toBe('Test User');
+		});
+
+		it('shares one in-flight GET /me between concurrent callers', async () => {
+			mocks.tokenStorage.hasTokens.mockReturnValue(true);
+			let resolveUser!: (user: unknown) => void;
+			mocks.oneDriveClient.getUserInfo.mockReturnValue(
+				new Promise((resolve) => {
+					resolveUser = resolve;
+				})
+			);
+			await plugin.onload();
+			mocks.oneDriveClient.getUserInfo.mockClear();
+
+			const first = plugin.loadConnectedUser();
+			const second = plugin.loadConnectedUser();
+			resolveUser({ id: '1', displayName: 'Test User', userPrincipalName: 'test@test.com' });
+
+			await expect(Promise.all([first, second])).resolves.toEqual([true, true]);
+			// onload's own background request is the one both callers joined.
+			expect(mocks.oneDriveClient.getUserInfo).not.toHaveBeenCalled();
+		});
+	});
+
+	it('isConnected is false without tokens or a cached user', async () => {
+		await plugin.onload();
+
+		expect(plugin.isConnected()).toBe(false);
+	});
+
+	it('isConnected follows the stored tokens, not a stale cached user', async () => {
+		(plugin as any).loadData = vi.fn().mockResolvedValue({
+			connectedUser: { id: '1', displayName: 'Test User', userPrincipalName: 'test@test.com' },
+		});
+		await plugin.onload();
+
+		expect(plugin.isConnected()).toBe(false);
+	});
+
+	it('onload keeps the legacy App Folder root confirmed for users with tokens and a cached profile', async () => {
+		mocks.tokenStorage.hasTokens.mockReturnValue(true);
+		vi.mocked(plugin.loadData).mockResolvedValue({
+			accessMode: OneDriveAccessMode.APP_FOLDER,
+			connectedUser: { id: '1', displayName: 'Test User', userPrincipalName: 'test@test.com' },
+		});
+
+		await plugin.onload();
+
+		expect(plugin.settings.appFolderSubpathConfirmed).toBe(true);
+	});
+
+	it('onload confirms the App Folder target for upgraded users who have tokens but no cached user', async () => {
+		mocks.tokenStorage.hasTokens.mockReturnValue(true);
+		mocks.oneDriveClient.getUserInfo.mockRejectedValue(new Error('502'));
+		(plugin as any).loadData = vi.fn().mockResolvedValue({
+			accessMode: OneDriveAccessMode.APP_FOLDER,
+		});
+
+		await plugin.onload();
+
+		expect(plugin.settings.appFolderSubpathConfirmed).toBe(true);
+	});
+
+	it('onload leaves the App Folder target unconfirmed for upgraded users with no tokens', async () => {
+		(plugin as any).loadData = vi.fn().mockResolvedValue({
+			accessMode: OneDriveAccessMode.APP_FOLDER,
+		});
+
+		await plugin.onload();
+
+		expect(plugin.settings.appFolderSubpathConfirmed).toBe(false);
+	});
+
+	it('keeps the legacy App Folder target unconfirmed after sign-in when only a cached profile existed', async () => {
+		vi.mocked(plugin.loadData).mockResolvedValue({
+			accessMode: OneDriveAccessMode.APP_FOLDER,
+			connectedUser: { id: 'old', displayName: 'Old User', userPrincipalName: 'old@test.com' },
+		});
+		await plugin.onload();
+
+		mocks.deviceCodeClient.authenticate.mockResolvedValue({
+			access_token: 'at',
+			refresh_token: 'rt',
+			expires_in: 3600,
+		});
+		await plugin.authenticate();
+
+		expect(plugin.settings.appFolderSubpathConfirmed).toBe(false);
+		expect(mocks.eventManager.startListening).not.toHaveBeenCalled();
+	});
+
+	it('onload keeps an explicit unconfirmed App Folder target even with tokens', async () => {
+		mocks.tokenStorage.hasTokens.mockReturnValue(true);
+		(plugin as any).loadData = vi.fn().mockResolvedValue({
+			accessMode: OneDriveAccessMode.APP_FOLDER,
+			appFolderSubpathConfirmed: false,
+		});
+
+		await plugin.onload();
+
+		expect(plugin.settings.appFolderSubpathConfirmed).toBe(false);
 	});
 
 	it('onload prefers the persisted relative path for shared folders', async () => {

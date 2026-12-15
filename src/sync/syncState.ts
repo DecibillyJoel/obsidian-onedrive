@@ -2,8 +2,8 @@
  * Sync state tracking and persistence
  */
 
-import { SyncState, FileState } from '../types';
-import { isConflictCopyPath } from '../utils/pathUtils';
+import { SyncState, FileState, PendingRemoteItem } from '../types';
+import { isConflictCopyPath, isExternalFileUri, isVaultRelativePath } from '../utils/pathUtils';
 import { logger } from '../utils/logger';
 
 /**
@@ -124,6 +124,8 @@ export class SyncStateManager {
 		deltaLink?: string;
 		deltaLinkScoped?: boolean;
 		obsidianDeltaLink?: string;
+		pendingRemoteItems?: SyncState['pendingRemoteItems'];
+		deviceSyncScope?: SyncState['deviceSyncScope'];
 	}): void {
 		if (!data) {
 			this.state = {
@@ -135,13 +137,24 @@ export class SyncStateManager {
 			return;
 		}
 
+		// Discard external file URIs before they can claim a remote ID.
+		// Legacy app-folder deltas can use leading-slash Drive paths as keys.
+		const fileStates = data.fileStates.filter(([path]) => !isExternalFileUri(path));
+		const discardedCount = data.fileStates.length - fileStates.length;
+		if (discardedCount > 0) {
+			logger.warn(`Sync state repair: discarded ${discardedCount} external file URI entries`);
+		}
 		this.state = {
 			lastSyncTime: data.lastSyncTime,
-			fileStates: new Map(data.fileStates),
+			fileStates: new Map(fileStates),
 			folderStates: new Map(data.folderStates || []),
 			deltaLink: data.deltaLink,
 			deltaLinkScoped: data.deltaLinkScoped,
 			obsidianDeltaLink: data.obsidianDeltaLink,
+			pendingRemoteItems: data.pendingRemoteItems?.filter((item) =>
+				item.__resolvedVaultPath && isVaultRelativePath(item.__resolvedVaultPath)
+			),
+			deviceSyncScope: data.deviceSyncScope,
 		};
 		this.rebuildIndexes();
 		this.sanitizeDuplicateRemoteIds();
@@ -166,6 +179,8 @@ export class SyncStateManager {
 		deltaLink?: string;
 		deltaLinkScoped?: boolean;
 		obsidianDeltaLink?: string;
+		pendingRemoteItems?: SyncState['pendingRemoteItems'];
+		deviceSyncScope?: SyncState['deviceSyncScope'];
 	} {
 		return {
 			lastSyncTime: this.state.lastSyncTime,
@@ -174,7 +189,26 @@ export class SyncStateManager {
 			deltaLink: this.state.deltaLink,
 			deltaLinkScoped: this.state.deltaLinkScoped,
 			obsidianDeltaLink: this.state.obsidianDeltaLink,
+			pendingRemoteItems: this.state.pendingRemoteItems,
+			deviceSyncScope: this.state.deviceSyncScope,
 		};
+	}
+
+	getPendingRemoteItems(): readonly PendingRemoteItem[] {
+		return this.state.pendingRemoteItems ?? [];
+	}
+
+	setPendingRemoteItems(items: PendingRemoteItem[]): void {
+		this.state.pendingRemoteItems = items.length ? items : undefined;
+	}
+
+	/** Previously applied sync scope (undefined if never recorded). */
+	getDeviceSyncScope(): SyncState['deviceSyncScope'] {
+		return this.state.deviceSyncScope;
+	}
+
+	setDeviceSyncScope(scope: SyncState['deviceSyncScope']): void {
+		this.state.deviceSyncScope = scope;
 	}
 
 	/**
@@ -240,7 +274,7 @@ export class SyncStateManager {
 	/**
 	 * Set .obsidian delta link after sync
 	 */
-	setObsidianDeltaLink(deltaLink: string): void {
+	setObsidianDeltaLink(deltaLink: string | undefined): void {
 		this.state.obsidianDeltaLink = deltaLink;
 	}
 
@@ -259,6 +293,10 @@ export class SyncStateManager {
 	 * Set file state
 	 */
 	setFileState(path: string, state: FileState): void {
+		if (isExternalFileUri(path)) {
+			logger.warn('Skipped tracking an external file URI');
+			return;
+		}
 		const previous = this.state.fileStates.get(path);
 		if (
 			previous?.oneDriveId &&

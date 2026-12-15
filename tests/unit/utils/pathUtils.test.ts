@@ -5,6 +5,13 @@
 import { describe, it, expect } from 'vitest';
 import {
 	normalizePath,
+	normalizeAdditionalSyncFolders,
+	validateAdditionalSyncFolders,
+	isInHiddenTopLevelFolder,
+	isOutOfDeviceScope,
+	getFoldersEnteringScope,
+	isInAdditionalSyncFolder,
+	getAdditionalFolderSyncPaths,
 	joinPath,
 	getParentPath,
 	getFileName,
@@ -12,8 +19,10 @@ import {
 	getFileNameWithoutExtension,
 	sanitizeFileName,
 	createConflictFileName,
+	isConflictCopyPath,
 	toOneDrivePath,
 	toVaultPath,
+	isPathWithinRoot,
 	encodePathForGraph,
 	stripGraphPrefix,
 	shouldSyncVaultPath,
@@ -116,6 +125,17 @@ describe('pathUtils', () => {
 			const result = createConflictFileName('README');
 			expect(result).toMatch(/^README \(conflict \d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}\)$/);
 		});
+
+		it.each([
+			['notes/archive/report.v2.md', /^notes\/archive\/report\.v2 \(conflict .*\)\.md$/],
+			['.claude/CLAUDE.md', /^\.claude\/CLAUDE \(conflict .*\)\.md$/],
+			['docs.v2/README', /^docs\.v2\/README \(conflict .*\)$/],
+			['.claude/.env', /^\.claude\/\.env \(conflict .*\)$/],
+		])('keeps the parent and basename of %s', (path, expected) => {
+			const copy = createConflictFileName(path);
+			expect(copy).toMatch(expected);
+			expect(isConflictCopyPath(copy)).toBe(true);
+		});
 	});
 
 	describe('toOneDrivePath', () => {
@@ -135,6 +155,10 @@ describe('pathUtils', () => {
 
 		it('should return path as-is if not under root', () => {
 			expect(toVaultPath('/other/file.md', '/vault')).toBe('/other/file.md');
+		});
+
+		it('should preserve a sibling folder whose name starts with the remote root name', () => {
+			expect(toVaultPath('/vault-backup/notes/file.md', '/vault')).toBe('/vault-backup/notes/file.md');
 		});
 
 		it('should handle shared drive paths after prefix stripping', () => {
@@ -162,6 +186,21 @@ describe('pathUtils', () => {
 			it('should handle empty remote root', () => {
 				expect(toVaultPath('notes/file.md', '')).toBe('notes/file.md');
 			});
+	});
+
+	describe('isPathWithinRoot', () => {
+		it.each([
+			['/vault/notes/file.md', '/vault/', true],
+			['/vault', '/vault/', true],
+			['/Vault/notes/file.md', '/vault', false],
+			['\\vault\\notes\\file.md', '\\vault\\', true],
+			['/vault', '/vault', true],
+			['notes/file.md', '', true],
+			['/vault-backup/notes/file.md', '/vault', false],
+			['', '/', true],
+		])('checks %j against root %j as %s', (path, root, expected) => {
+			expect(isPathWithinRoot(path, root)).toBe(expected);
+		});
 	});
 
 	describe('encodePathForGraph', () => {
@@ -266,6 +305,17 @@ describe('pathUtils', () => {
 	});
 
 	describe('shouldSyncVaultPath', () => {
+		it('applies exact config file settings to their dated conflict copies', () => {
+			const appCopy = createConflictFileName('.obsidian/app.json');
+			const pluginCopy = createConflictFileName('.obsidian/plugins/calendar/data.json');
+			const ownCopy = createConflictFileName('.obsidian/plugins/onedrive-sync/data.json');
+			expect(shouldSyncVaultPath(appCopy, false, true, '.obsidian')).toBe(true);
+			expect(shouldSyncVaultPath(appCopy, false, false, '.obsidian')).toBe(false);
+			expect(shouldSyncVaultPath(pluginCopy, true, false, '.obsidian', false, false, true)).toBe(true);
+			expect(shouldSyncVaultPath(pluginCopy, true, false, '.obsidian')).toBe(false);
+			expect(shouldSyncVaultPath(ownCopy, true, true, '.obsidian', true, true, true)).toBe(false);
+		});
+
 		it('should sync non-.obsidian files by default', () => {
 			expect(shouldSyncVaultPath('notes/file.md', false, false, '.obsidian')).toBe(true);
 		});
@@ -281,7 +331,14 @@ describe('pathUtils', () => {
 				true
 			);
 			expect(shouldSyncVaultPath('.config/workspace.json', true, true, '.config')).toBe(false);
-			expect(shouldSyncVaultPath('.obsidian/app.json', false, true, '.config')).toBe(true);
+			// Another vault's stray `.obsidian/` is just a hidden folder here:
+			// out of scope unless this device opts in to it.
+			expect(shouldSyncVaultPath('.obsidian/app.json', false, true, '.config')).toBe(false);
+			expect(
+				shouldSyncVaultPath('.obsidian/app.json', false, true, '.config', false, false, false, {
+					includeHiddenFolders: ['.obsidian'],
+				})
+			).toBe(true);
 		});
 
 		it('should sync app settings files when syncAppSettings is enabled', () => {
@@ -402,10 +459,9 @@ describe('pathUtils', () => {
 
 		it('should work with custom configDir for snippets', () => {
 			expect(shouldSyncVaultPath('.config/snippets/my-style.css', false, false, '.config', true)).toBe(true);
-			// .obsidian/snippets/ is not in .config configDir -- treated as a regular vault file, always synced
-			expect(shouldSyncVaultPath('.obsidian/snippets/my-style.css', false, false, '.config', true)).toBe(true);
-			// .obsidian/snippets/ without syncCssSnippets -- still synced as a regular vault file
-			expect(shouldSyncVaultPath('.obsidian/snippets/my-style.css', false, false, '.config', false)).toBe(true);
+			// .obsidian/ is not the configDir here -- it is a hidden folder, synced only when opted in
+			expect(shouldSyncVaultPath('.obsidian/snippets/my-style.css', false, false, '.config', true)).toBe(false);
+			expect(shouldSyncVaultPath('.obsidian/snippets/my-style.css', false, false, '.config', false)).toBe(false);
 		});
 
 		it('should NOT sync bookmarks when syncBookmarks is disabled (default)', () => {
@@ -427,8 +483,8 @@ describe('pathUtils', () => {
 
 		it('should work with custom configDir for bookmarks', () => {
 			expect(shouldSyncVaultPath('.config/bookmarks.json', false, false, '.config', false, true)).toBe(true);
-			// .obsidian/bookmarks.json is not in .config configDir -- treated as a regular vault file, always synced
-			expect(shouldSyncVaultPath('.obsidian/bookmarks.json', false, false, '.config', false, true)).toBe(true);
+			// .obsidian/ is not the configDir here -- it is a hidden folder, synced only when opted in
+			expect(shouldSyncVaultPath('.obsidian/bookmarks.json', false, false, '.config', false, true)).toBe(false);
 		});
 	});
 
@@ -443,5 +499,128 @@ describe('pathUtils', () => {
 				'.obsidian/plugins/calendar/data.json'
 			);
 		});
+	});
+});
+
+describe('additional sync folders', () => {
+	it('normalizes user input', () => {
+		expect(
+			normalizeAdditionalSyncFolders([' .claude ', '.claude/', '\\.xyz', '', '../x', 'a/../b'], '.obsidian')
+		).toEqual(['.claude', '.xyz']);
+	});
+
+	it('rejects non-hidden folders and the config dir with a reason', () => {
+		expect(
+			validateAdditionalSyncFolders(['.claude', 'Attachments', 'notes/.hidden', '.obsidian', '.obsidian/x', '../x'], '.obsidian')
+		).toEqual({
+			folders: ['.claude'],
+			rejected: [
+				{ folder: 'Attachments', reason: 'not-hidden' },
+				{ folder: 'notes/.hidden', reason: 'not-hidden' },
+				{ folder: '.obsidian', reason: 'config-dir' },
+				{ folder: '.obsidian/x', reason: 'config-dir' },
+				{ folder: '../x', reason: 'invalid' },
+			],
+		});
+	});
+
+	it('ignores a non-array stored value instead of iterating a string', () => {
+		expect(normalizeAdditionalSyncFolders('.claude', '.obsidian')).toEqual([]);
+		expect(normalizeAdditionalSyncFolders(undefined, '.obsidian')).toEqual([]);
+	});
+
+	it('matches paths inside configured folders', () => {
+		expect(isInAdditionalSyncFolder('.claude/a/b.md', ['.claude'])).toBe(true);
+		expect(isInAdditionalSyncFolder('.claude', ['.claude'])).toBe(true);
+		expect(isInAdditionalSyncFolder('.claudex/a.md', ['.claude'])).toBe(false);
+	});
+
+	it('lists files recursively through the adapter', async () => {
+		const tree: Record<string, { folders: string[]; files: string[] }> = {
+			'.claude': { folders: ['.claude/sub'], files: ['.claude/a.json'] },
+			'.claude/sub': { folders: [], files: ['.claude/sub/b.md'] },
+		};
+		const adapter = {
+			list: async (p: string) => {
+				if (!tree[p]) throw new Error('missing');
+				return tree[p];
+			},
+		};
+		expect(await getAdditionalFolderSyncPaths(['.claude', '.missing'], adapter)).toEqual([
+			'.claude/a.json',
+			'.claude/sub/b.md',
+		]);
+	});
+});
+
+describe('per-device sync filter in shouldSyncVaultPath', () => {
+	const sync = (path: string, filter = {}) =>
+		shouldSyncVaultPath(path, true, true, '.obsidian', true, true, true, filter);
+
+	it('keeps hidden top-level folders out of scope unless included', () => {
+		expect(sync('.claude/settings.json')).toBe(false);
+		expect(sync('.trash/old.md')).toBe(false);
+		expect(sync('.claude/settings.json', { includeHiddenFolders: ['.claude'] })).toBe(true);
+		expect(sync('.git/HEAD', { includeHiddenFolders: ['.claude'] })).toBe(false);
+	});
+
+	it('leaves normal paths, root dot files and the config dir to the regular rules', () => {
+		expect(sync('notes/a.md')).toBe(true);
+		expect(sync('.syncIgnore')).toBe(true);
+		expect(sync('.obsidian/app.json')).toBe(true);
+		expect(sync('.obsidian/workspace.json', { includeHiddenFolders: ['.claude'] })).toBe(false);
+	});
+
+	it('never syncs .obsidian paths inside an included folder past the own-plugin exclusion', () => {
+		const filter = { includeHiddenFolders: ['.claude'] };
+		expect(sync('.claude/.obsidian/app.json', filter)).toBe(true);
+		expect(sync('.obsidian/plugins/onedrive-sync/data.json', filter)).toBe(false);
+	});
+
+	it('excludes win over includes and over normal vault paths (both directions)', () => {
+		expect(sync('PDFs/big.pdf', { excludeFolders: ['PDFs'] })).toBe(false);
+		expect(sync('PDFsX/big.pdf', { excludeFolders: ['PDFs'] })).toBe(true);
+		expect(
+			sync('.claude/cache/x', { includeHiddenFolders: ['.claude'], excludeFolders: ['.claude/cache'] })
+		).toBe(false);
+	});
+
+	it('identifies hidden top-level folders', () => {
+		expect(isInHiddenTopLevelFolder('.claude/a')).toBe(true);
+		expect(isInHiddenTopLevelFolder('.syncIgnore')).toBe(false);
+		expect(isInHiddenTopLevelFolder('notes/.hidden/a')).toBe(false);
+	});
+});
+
+describe('device scope helpers', () => {
+	it('never syncs this plugin\'s folder inside an included folder (another config layout)', () => {
+		const filter = { includeHiddenFolders: ['.obsidian'] };
+		const sync = (p: string) => shouldSyncVaultPath(p, true, true, '.config', true, true, true, filter);
+		expect(sync('.obsidian/app.json')).toBe(true);
+		expect(sync('.obsidian/plugins/onedrive-sync/data.json')).toBe(false);
+		expect(sync('.obsidian/plugins/obsidian-onedrive/data.json')).toBe(false);
+	});
+
+	it('judges files and folders against the filter', () => {
+		const filter = { includeHiddenFolders: ['.claude'], excludeFolders: ['PDFs'] };
+		expect(isOutOfDeviceScope('.git/HEAD', '.obsidian', filter)).toBe(true);
+		expect(isOutOfDeviceScope('.git', '.obsidian', filter, true)).toBe(true);
+		expect(isOutOfDeviceScope('.claude', '.obsidian', filter, true)).toBe(false);
+		expect(isOutOfDeviceScope('PDFs', '.obsidian', filter, true)).toBe(true);
+		expect(isOutOfDeviceScope('PDFs/a.pdf', '.obsidian', filter)).toBe(true);
+		expect(isOutOfDeviceScope('notes/a.md', '.obsidian', filter)).toBe(false);
+		expect(isOutOfDeviceScope('.obsidian/app.json', '.obsidian', filter)).toBe(false);
+	});
+
+	it('lists folders entering scope: new includes and dropped excludes', () => {
+		expect(getFoldersEnteringScope(undefined, {})).toEqual([]);
+		expect(getFoldersEnteringScope(undefined, { includeHiddenFolders: ['.claude'] })).toEqual(['.claude']);
+		expect(
+			getFoldersEnteringScope(
+				{ includeHiddenFolders: ['.claude'], excludeFolders: ['PDFs', 'Big'] },
+				{ includeHiddenFolders: ['.claude', '.cursor'], excludeFolders: ['Big'] }
+			)
+		).toEqual(['.cursor', 'PDFs']);
+		expect(getFoldersEnteringScope({ includeHiddenFolders: ['.claude'] }, {})).toEqual([]);
 	});
 });

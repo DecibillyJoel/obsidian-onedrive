@@ -6,6 +6,8 @@
 import { Platform, Plugin, Notice, TFile } from 'obsidian';
 import {
 	AccountType,
+	type ConfigSyncToggles,
+	type SyncScope,
 	PluginSettings,
 	DEFAULT_SETTINGS,
 	DEFAULT_EXPERIMENTAL_SETTINGS,
@@ -15,7 +17,13 @@ import {
 } from './types';
 import { DEFAULT_ONEDRIVE_CLIENT_ID, resolveOAuthEndpoints, resolveOAuthScopes } from './constants';
 import { logger, LogLevel } from './utils/logger';
-import { shouldSyncVaultPath } from './utils/pathUtils';
+import {
+	type DeviceSyncFilter,
+	shouldSyncVaultPath,
+	validateAdditionalSyncFolders,
+	validateExcludedSyncFolders,
+	type AdditionalSyncFolderValidation,
+} from './utils/pathUtils';
 import {
 	applyVaultLogHook as applyPluginVaultLogHook,
 	type VaultLogAdapter,
@@ -117,6 +125,10 @@ export default class OneDriveSyncPlugin extends Plugin {
 	private currentProgressMessage?: string;
 	private mobileProgressNotice?: Notice;
 	private lastSavedSettings?: string;
+	/** Set by loadSettings() when the App Folder upgrade migration needs the token check. */
+	private appFolderConfirmMigrationPending = false;
+	/** In-flight GET /me for the current client, shared by concurrent callers. */
+	private connectedUserLoad?: { client: OneDriveClient; promise: Promise<boolean> };
 
 	async onload() {
 		logger.info('Loading OneDrive Sync plugin');
@@ -149,6 +161,11 @@ export default class OneDriveSyncPlugin extends Plugin {
 			await this.saveData(this.settings);
 		}
 		this.syncStateManager.loadState(this.settings.syncState);
+
+		if (this.appFolderConfirmMigrationPending && this.isConnected()) {
+			this.settings.appFolderSubpathConfirmed = true;
+		}
+		this.appFolderConfirmMigrationPending = false;
 
 		// A misconfigured identity must not stop the plugin from loading — it leaves
 		// the client unset, and the error surfaces when the user connects or syncs.
@@ -379,17 +396,7 @@ export default class OneDriveSyncPlugin extends Plugin {
 					await this.performSync();
 				},
 				this.syncStateManager,
-				(path) =>
-					shouldSyncVaultPath(
-						path,
-						this.settings.syncPluginManifests,
-						this.settings.syncAppSettings,
-						this.app.vault.configDir,
-						this.settings.syncCssSnippets,
-						this.settings.syncBookmarks,
-						this.settings.syncPluginData,
-						this.settings.syncAllHiddenFiles
-					),
+				(path) => this.shouldSyncPath(path),
 				this.settings.syncOnFileChange ?? true,
 				this.getFileChangeSyncDelayMs()
 			);
@@ -452,17 +459,9 @@ export default class OneDriveSyncPlugin extends Plugin {
 					remoteRootOnDrive,
 					isAppFolder,
 					conflictQueue: this.conflictQueue,
-					shouldSyncPath: (path) =>
-						shouldSyncVaultPath(
-							path,
-							this.settings.syncPluginManifests,
-							this.settings.syncAppSettings,
-							this.app.vault.configDir,
-							this.settings.syncCssSnippets,
-							this.settings.syncBookmarks,
-							this.settings.syncPluginData,
-							this.settings.syncAllHiddenFiles
-						),
+					shouldSyncPath: (path, scope) => this.shouldSyncPath(path, scope),
+					getConfigSyncToggles: () => this.getConfigSyncToggles(),
+					getDeviceSyncFilter: () => this.getDeviceSyncFilter(),
 					getLargeDeleteThreshold: () => this.settings.largeDeleteThreshold ?? 0,
 					getNotificationLevel: () => this.settings.notificationLevel ?? 'all',
 					largeDeleteWarningHandler: (info) => this.handleLargeDeleteWarning(info),
@@ -500,18 +499,52 @@ export default class OneDriveSyncPlugin extends Plugin {
 			return false;
 		}
 
+		// GET /me can take tens of seconds to fail (each 5xx attempt is retried
+		// with backoff), so callers that ask while a fetch is already running —
+		// e.g. the settings tab opening right after sign-in — share that fetch
+		// instead of starting another.
+		const client = this.oneDriveClient;
+		if (this.connectedUserLoad?.client !== client) {
+			const load = {
+				client,
+				promise: this.fetchConnectedUser(client).finally(() => {
+					if (this.connectedUserLoad === load) {
+						this.connectedUserLoad = undefined;
+					}
+				}),
+			};
+			this.connectedUserLoad = load;
+		}
+		return this.connectedUserLoad.promise;
+	}
+
+	private async fetchConnectedUser(client: OneDriveClient): Promise<boolean> {
 		try {
-			const userInfo = await this.oneDriveClient.getUserInfo();
+			const userInfo = await client.getUserInfo();
 			// Re-check: a disconnect/reconnect may have happened meanwhile.
-			if (!this.settings.connectedUser) {
+			if (!this.settings.connectedUser && this.oneDriveClient === client) {
 				this.settings.connectedUser = userInfo;
 				await this.saveSettings();
 				return true;
 			}
 		} catch (error) {
-			logger.warn('Failed to load connected user info:', error);
+			// Display-only: the account is still connected and syncing works.
+			// The next settings-tab open (or reconnect) tries again.
+			logger.warn('Failed to load connected user info (sync is unaffected):', error);
 		}
 		return false;
+	}
+
+	/**
+	 * Whether the plugin holds credentials for a OneDrive account.
+	 *
+	 * Connection state comes from the stored tokens, not from `connectedUser`:
+	 * the latter is only the display identity from GET /me, which can fail
+	 * (e.g. Graph returning 502) after a perfectly good sign-in. Gating the UI
+	 * on it hid the sync folder picker and left sync unconfigurable (#208).
+	 */
+	isConnected(): boolean {
+		return this.tokenStorage.hasTokens();
 	}
 
 	private buildDeviceCodeClient(): DeviceCodeFlowClient {
@@ -644,6 +677,11 @@ export default class OneDriveSyncPlugin extends Plugin {
 				tokenResponse.refresh_token,
 				tokenResponse.expires_in
 			);
+
+			// The cached display identity belongs to whatever account was signed
+			// in before (possibly another one, e.g. data.json synced from a device
+			// with different tokens). Drop it so GET /me fetches the new one.
+			this.settings.connectedUser = undefined;
 
 			// Save settings
 			await this.saveSettings();
@@ -1128,6 +1166,7 @@ export default class OneDriveSyncPlugin extends Plugin {
 							false,
 							false,
 							this.settings.syncPluginData,
+							this.getDeviceSyncFilter(),
 							this.settings.syncAllHiddenFiles
 						)
 				);
@@ -1194,6 +1233,21 @@ export default class OneDriveSyncPlugin extends Plugin {
 		this.normalizeIdentitySettings();
 		this.settings.syncAllHiddenFiles = loaded.syncAllHiddenFiles === true;
 
+		// data.json is user-editable: keep only valid hidden-folder entries.
+		const folderValidation = validateAdditionalSyncFolders(
+			this.settings.additionalSyncFolders,
+			this.app.vault.configDir
+		);
+		if (folderValidation.rejected.length > 0) {
+			logger.info(
+				`Ignoring invalid additional sync folder(s): ${folderValidation.rejected
+					.map((r) => `${r.folder} (${r.reason})`)
+					.join(', ')}`
+			);
+		}
+		this.settings.additionalSyncFolders = folderValidation.folders;
+		this.settings.excludedSyncFolders = validateExcludedSyncFolders(this.settings.excludedSyncFolders).folders;
+
 		// Migrate legacy enableDebugLogging boolean → logLevel string
 		const raw = this.settings as unknown as Record<string, unknown>;
 		if ('enableDebugLogging' in raw) {
@@ -1203,15 +1257,17 @@ export default class OneDriveSyncPlugin extends Plugin {
 			delete raw['enableDebugLogging'];
 		}
 
-		// Migration: existing connected users in App Folder mode should keep syncing
-		// without requiring a one-time re-selection after upgrade.
+		// Carry forward a saved legacy subpath. For the implicit root, finish
+		// migration after credentials load. Cached GET /me data from pre-#75
+		// settings may travel without credentials. Settings synced from post-#75
+		// devices carry an explicit confirmation value, which takes precedence.
+		this.appFolderConfirmMigrationPending = false;
 		if (this.settings.accessMode === OneDriveAccessMode.APP_FOLDER) {
 			if (typeof loaded.appFolderSubpathConfirmed === 'boolean') {
 				this.settings.appFolderSubpathConfirmed = loaded.appFolderSubpathConfirmed;
 			} else {
-				this.settings.appFolderSubpathConfirmed = !!(
-					this.settings.connectedUser || this.settings.appFolderSubpath
-				);
+				this.settings.appFolderSubpathConfirmed = Boolean(this.settings.appFolderSubpath);
+				this.appFolderConfirmMigrationPending = !this.settings.appFolderSubpathConfirmed;
 			}
 		}
 	}
@@ -1333,6 +1389,65 @@ export default class OneDriveSyncPlugin extends Plugin {
 		await this.saveSettings();
 	}
 
+	/**
+	 * This device's include/exclude filter. It is built from settings in the
+	 * plugin's own data.json, which never syncs, so it is per-device.
+	 */
+	getDeviceSyncFilter(): DeviceSyncFilter {
+		return {
+			includeHiddenFolders: this.settings.additionalSyncFolders,
+			excludeFolders: this.settings.excludedSyncFolders,
+		};
+	}
+
+	private getConfigSyncToggles(): ConfigSyncToggles {
+		const { syncPluginManifests, syncAppSettings, syncCssSnippets, syncBookmarks, syncPluginData } = this.settings;
+		return { syncPluginManifests, syncAppSettings, syncCssSnippets, syncBookmarks, syncPluginData };
+	}
+
+	/** The engine supplies its run snapshot. The event manager uses live settings. */
+	shouldSyncPath(path: string, scope?: SyncScope): boolean {
+		// The engine supplies config toggles. Missing keys in a snapshot are off.
+		const config = scope ? (scope.config ?? {}) : this.settings;
+		return shouldSyncVaultPath(
+			path,
+			config.syncPluginManifests,
+			config.syncAppSettings,
+			this.app.vault.configDir,
+			config.syncCssSnippets,
+			config.syncBookmarks,
+			config.syncPluginData,
+			scope ?? this.getDeviceSyncFilter(),
+			this.settings.syncAllHiddenFiles
+		);
+	}
+
+	async onAdditionalSyncFoldersChanged(folders: string[]): Promise<AdditionalSyncFolderValidation> {
+		const validation = validateAdditionalSyncFolders(folders, this.app.vault.configDir);
+		const normalized = validation.folders;
+		const current = this.settings.additionalSyncFolders;
+		if (normalized.length === current.length && normalized.every((f, i) => f === current[i])) {
+			return validation;
+		}
+		this.settings.additionalSyncFolders = normalized;
+		await this.saveSettings();
+		return validation;
+	}
+
+	async onExcludedSyncFoldersChanged(folders: string[]): Promise<AdditionalSyncFolderValidation> {
+		const validation = validateExcludedSyncFolders(folders);
+		const current = this.settings.excludedSyncFolders;
+		if (
+			validation.folders.length === current.length &&
+			validation.folders.every((folder, index) => folder === current[index])
+		) {
+			return validation;
+		}
+		this.settings.excludedSyncFolders = validation.folders;
+		await this.saveSettings();
+		return validation;
+	}
+
 	async resetSyncToken(): Promise<void> {
 		this.syncStateManager.clearDeltaLink();
 		await this.saveSettings();
@@ -1365,8 +1480,10 @@ export default class OneDriveSyncPlugin extends Plugin {
 		this.isSyncing = true;
 		try {
 			this.setSyncStatus(SyncStatus.SYNCING);
-			await this.syncEngine.reconcileFromCloud();
-			await this.saveSettings();
+			const result = await this.syncEngine.reconcileFromCloud();
+			if (result === 'completed') {
+				await this.saveSettings();
+			}
 			this.setSyncStatus(SyncStatus.IDLE);
 		} catch (error) {
 			this.setSyncStatus(SyncStatus.ERROR);
@@ -1402,8 +1519,10 @@ export default class OneDriveSyncPlugin extends Plugin {
 		this.isSyncing = true;
 		try {
 			this.setSyncStatus(SyncStatus.SYNCING);
-			await this.syncEngine.reconcileToCloud();
-			await this.saveSettings();
+			const result = await this.syncEngine.reconcileToCloud();
+			if (result === 'completed') {
+				await this.saveSettings();
+			}
 			this.setSyncStatus(SyncStatus.IDLE);
 		} catch (error) {
 			this.setSyncStatus(SyncStatus.ERROR);

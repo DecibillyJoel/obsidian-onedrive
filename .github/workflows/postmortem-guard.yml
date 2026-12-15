@@ -1,3 +1,10 @@
+# This GitHub Actions workflow remains disabled.
+# After each bug-fix merge, the maintainer's Orca bot, Steward, coordinates
+# the postmortem using .github/skills/postmortem/SKILL.md. Codex prepares a
+# hardening PR when warranted, Claude reviews it independently, and Steward
+# posts the writeup on the bug issue. The maintainer merges hardening PRs.
+# The workflow below is retained for reference.
+
 name: Postmortem PR Guard
 
 # Postmortem hardening PRs (opened by the Copilot coding agent via

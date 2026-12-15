@@ -246,6 +246,7 @@ export const es = {
 			connectionStatus: {
 				name: 'Estado de conexión',
 				connectedAs: 'Conectado como: {{displayName}} ({{userPrincipalName}})',
+				connectedAccountUnknown: 'Conectado (nombre de la cuenta no disponible)',
 				notConnected: 'No conectado',
 				connect: 'Conectar a OneDrive',
 				disconnect: 'Desconectar',
@@ -336,6 +337,18 @@ export const es = {
 			bookmarks: {
 				name: 'Sincronizar marcadores',
 				desc: 'Sincronizar {{configDir}}/bookmarks.json para mantener los marcadores consistentes entre dispositivos.',
+			},
+			additionalFolders: {
+				name: 'Additional folders to sync',
+				desc: 'Advanced, this device only: hidden top-level folders (such as .claude) to sync, one per line. A device that does not list a folder neither uploads nor downloads it. Every file inside is checked on each sync, so keep these folders small or use .syncIgnore.',
+				placeholder: '.claude',
+				rejected: 'Ignored {{folders}}: only hidden top-level folders (starting with ".") other than the config folder can be added here.',
+			},
+			excludedFolders: {
+				name: 'Excluded folders',
+				desc: 'This device only. Enter one vault-relative folder per line. Each entry excludes that folder and everything under it. Existing files stay on this device and in OneDrive.',
+				placeholder: 'Attachments/PDFs',
+				rejected: 'Ignored {{folders}}. Use vault-relative folder paths without "." or ".." segments.',
 			},
 			allHiddenFiles: {
 				name: 'Sync all hidden files and folders (power user)',

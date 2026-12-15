@@ -1,3 +1,4 @@
+import type { DeviceSyncFilter } from './utils/pathUtils';
 /**
  * TypeScript interfaces and types for the OneDrive sync plugin
  */
@@ -72,6 +73,12 @@ export interface OneDriveItem {
 	__resolvedVaultPath?: string;
 }
 
+export interface PendingRemoteItem extends OneDriveItem {
+	__resolvedVaultPath: string;
+	retryScopeComparison?: boolean;
+	localStat?: { mtime: number; size: number };
+}
+
 export interface OneDriveUploadSession {
 	uploadUrl: string;
 	expirationDateTime: string;
@@ -89,6 +96,14 @@ export interface OneDriveUser {
 // Sync Types
 // ============================================================================
 
+export type ConfigSyncToggles = Pick<PluginSettings,
+	'syncPluginManifests' | 'syncAppSettings' | 'syncCssSnippets' | 'syncBookmarks' | 'syncPluginData'
+>;
+
+export interface SyncScope extends DeviceSyncFilter {
+	config?: Partial<ConfigSyncToggles>;
+}
+
 export interface SyncState {
 	lastSyncTime: number; // Unix timestamp in milliseconds
 	fileStates: Map<string, FileState>;
@@ -100,7 +115,10 @@ export interface SyncState {
 	deltaLinkScoped?: boolean; // true when deltaLink was produced by the scoped
 	// app-folder query (issue #97). Legacy tokens minted before the fix lack this
 	// and are tossed once so a fresh, subfolder-scoped cursor replaces them.
+	pendingRemoteItems?: PendingRemoteItem[]; // Delta items whose remote work failed
 	obsidianDeltaLink?: string; // Separate delta cursor for .obsidian scope
+	// Scope used to detect paths entering sync on this device.
+	deviceSyncScope?: SyncScope;
 }
 
 export interface FileState {
@@ -130,25 +148,43 @@ export interface LocalChange {
 }
 
 export interface DeltaResponse {
+	resynced?: boolean; // An expired cursor was replaced with a full listing
 	items: OneDriveItem[];
 	deltaLink: string;
 }
 
 export enum SyncDirection {
 	UPLOAD = 'upload',
+	DELETE_REMOTE = 'delete_remote',
 	DOWNLOAD = 'download',
 	SKIP = 'skip',
 	CONFLICT = 'conflict',
 	MOVE = 'move', // Atomic move/rename using OneDrive PATCH API
 }
 
-export interface SyncOperation {
+export type SyncOperation = {
 	path: string;
-	direction: SyncDirection;
+} & (
+	| { direction: SyncDirection.DELETE_REMOTE; deleteRemoteId: string }
+	/**
+	 * OneDrive ID of the remote item whose deletion drives this DOWNLOAD. The
+	 * local delete only proceeds while this id still owns `path`, so a tombstone
+	 * cannot remove an unrelated file that has since taken the path over.
+	 */
+	| { direction: SyncDirection.DOWNLOAD; deleteRemoteId?: string }
+	| {
+			direction: Exclude<
+				SyncDirection,
+				SyncDirection.DELETE_REMOTE | SyncDirection.DOWNLOAD
+			>;
+			deleteRemoteId?: never;
+	  }
+) & {
 	localState?: FileState;
 	remoteState?: FileState;
 	// For MOVE operations: the OneDrive ID of the item to move
 	moveFromId?: string;
+	moveWithRemoteChange?: boolean;
 	/**
 	 * True when this DOWNLOAD writes a CREATE_DUPLICATE conflict copy to a new
 	 * dated path. Such a copy has no remote counterpart of its own yet, so it
@@ -157,17 +193,13 @@ export interface SyncOperation {
 	 */
 	isConflictCopy?: boolean;
 	/**
-	 * OneDrive ID of the remote item whose deletion drives this DOWNLOAD. The
-	 * local delete only proceeds while this id still owns `path`, so a tombstone
-	 * cannot remove an unrelated file that has since taken the path over.
-	 */
-	deleteRemoteId?: string;
-	/**
 	 * False when this DOWNLOAD must NOT claim the remote item's OneDrive ID as
 	 * the local path's identity — used for copies written to a new dated path.
 	 */
 	trackRemoteId?: boolean;
-}
+	/** Conflict copy that must be written before uploading an untracked local file. */
+	preserveRemoteCopyAt?: string;
+};
 
 /**
  * Outcome of pulling unsynced files for installed plugins.
@@ -242,8 +274,8 @@ export interface SyncEngineOptions {
 	 * Uses a minimal interface to avoid circular imports.
 	 */
 	conflictQueue?: SyncEngineConflictQueue;
-	/** Filter function to determine which paths should sync */
-	shouldSyncPath?: (path: string) => boolean;
+	/** Decide scope from the engine's supplied snapshot instead of live settings. */
+	shouldSyncPath?: (path: string, scope?: SyncScope) => boolean;
 	/** Returns the threshold for large delete warnings (0 = disabled) */
 	getLargeDeleteThreshold?: () => number;
 	/** Handler called when large delete threshold is exceeded */
@@ -270,6 +302,15 @@ export interface SyncEngineOptions {
 	 * .workspaces and the whole config dir (power-user mode).
 	 */
 	isSyncAllHiddenFiles?: () => boolean;
+	/**
+	 * Extra hidden vault-relative folders to sync, e.g. `.claude`. Ignored
+	 * when `getDeviceSyncFilter` is given (its includeHiddenFolders wins).
+	 */
+	getAdditionalSyncFolders?: () => string[];
+	/** This device's include/exclude filter (lives in never-synced data.json). */
+	getDeviceSyncFilter?: () => DeviceSyncFilter;
+	/** Reads the config-file opt-ins at the start of each run. */
+	getConfigSyncToggles?: () => ConfigSyncToggles;
 	/**
 	 * True when running in app-folder mode. Used to detect and retire a legacy,
 	 * unscoped app-folder delta cursor that could return sibling vaults' files
@@ -375,11 +416,15 @@ export interface PluginSettings {
 	syncCssSnippets: boolean; // Opt-in sync for CSS snippets in .obsidian/snippets/
 	syncBookmarks: boolean; // Opt-in sync for Obsidian bookmarks (.obsidian/bookmarks.json)
 	syncAllHiddenFiles: boolean; // Sync every hidden path, including .workspaces and all of the config dir
+	excludedSyncFolders: string[]; // Vault-relative folders excluded on this device
+	additionalSyncFolders: string[]; // Extra hidden vault-relative folders to sync (e.g. .claude)
 	syncState?: {
 		lastSyncTime: number;
 		fileStates: Array<[string, FileState]>;
 		deltaLink?: string;
 		obsidianDeltaLink?: string;
+		pendingRemoteItems?: SyncState['pendingRemoteItems'];
+		deviceSyncScope?: SyncState['deviceSyncScope'];
 	};
 	conflictQueue?: PersistedConflictQueue;
 
@@ -424,6 +469,8 @@ export const DEFAULT_SETTINGS: PluginSettings = {
 	syncCssSnippets: false,
 	syncBookmarks: false,
 	syncAllHiddenFiles: false,
+	additionalSyncFolders: [],
+	excludedSyncFolders: [],
 	syncState: undefined,
 	conflictQueue: undefined,
 

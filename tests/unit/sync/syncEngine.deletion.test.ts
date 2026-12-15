@@ -18,6 +18,7 @@ import { mockApp, makeTFile } from '../../setup';
 import { SyncEngine } from '../../../src/sync/syncEngine';
 import { SyncStateManager } from '../../../src/sync/syncState';
 import { ConflictResolver } from '../../../src/sync/conflictResolver';
+import { shouldSyncVaultPath } from '../../../src/utils/pathUtils';
 import {
 	ConflictResolutionStrategy,
 	LocalChangeType,
@@ -233,6 +234,38 @@ describe('SyncEngine deletion permutations', () => {
 		};
 	});
 
+	it.each([
+		{ syncAppSettings: true, expectedDeletes: ['config-conflict-id'] },
+		{ syncAppSettings: false, expectedDeletes: [] },
+	])('handles a locally deleted config conflict copy with app settings sync set to $syncAppSettings',
+		async ({ syncAppSettings, expectedDeletes }) => {
+			const path = '.obsidian/app (conflict 2026-05-25 12-30-45).json';
+			stateManager.setLastSyncTime(Date.now());
+			stateManager.setDeltaLink('previous-delta');
+			stateManager.setFileState(path, {
+				path,
+				localMtime: 1,
+				remoteHash: 'conflict-hash',
+				size: 10,
+				remoteModifiedTime: 2,
+				oneDriveId: 'config-conflict-id',
+			});
+
+			await createEngine((candidate) =>
+				shouldSyncVaultPath(candidate, false, syncAppSettings, '.obsidian')
+			).performSync();
+
+			expect(mockFileOps.deleteFile.mock.calls).toEqual(expectedDeletes.map((id) => [id]));
+			if (syncAppSettings) {
+				expect(mockApp.vault.adapter.stat).toHaveBeenCalledWith(path);
+				expect(stateManager.getFileState(path)).toBeUndefined();
+			} else {
+				expect(mockApp.vault.adapter.stat).not.toHaveBeenCalledWith(path);
+				expect(stateManager.getFileState(path)?.oneDriveId).toBe('config-conflict-id');
+			}
+		}
+	);
+
 	it('deletes a single tracked file remotely when it is deleted locally', async () => {
 		stateManager.setLastSyncTime(Date.now());
 		stateManager.setFileState('notes/solo.md', {
@@ -393,7 +426,7 @@ describe('SyncEngine deletion permutations', () => {
 		expect(mockFileOps.deleteFile).not.toHaveBeenCalled();
 	});
 
-	it('converts a config upload into a remote delete when the file vanishes before execution', async () => {
+	it('keeps tracked state when a config file vanishes before upload', async () => {
 		const configPath = '.obsidian/app.json';
 		stateManager.setLastSyncTime(Date.now());
 		stateManager.setFileState(configPath, {
@@ -411,9 +444,10 @@ describe('SyncEngine deletion permutations', () => {
 
 		await createEngine((path) => path === configPath).performSync();
 
-		expect(mockFileOps.deleteFile).toHaveBeenCalledWith('config-id');
+		expect(mockFileOps.deleteFile).not.toHaveBeenCalled();
 		expect(mockFileOps.uploadFile).not.toHaveBeenCalled();
-		expect(stateManager.getFileState(configPath)).toBeUndefined();
+		expect(stateManager.getFileState(configPath)?.oneDriveId).toBe('config-id');
+		expect(mockEventManager.removeDirtyPaths).toHaveBeenCalledWith([configPath]);
 	});
 
 	it('deletes a local file when the cloud delta reports a single file delete', async () => {
@@ -571,6 +605,31 @@ describe('SyncEngine deletion permutations', () => {
 		expect(stateManager.getFolderPathById('plugin-a-folder-id')).toBeUndefined();
 	});
 
+	it('keeps the remote config folder when its local stat fails', async () => {
+		const folder = '.obsidian/plugins/plugin-a';
+		const path = `${folder}/main.js`;
+		stateManager.setLastSyncTime(Date.now());
+		stateManager.setFileState(path, {
+			path,
+			localMtime: 1,
+			remoteHash: 'main-hash',
+			size: 10,
+			remoteModifiedTime: 2,
+			oneDriveId: 'plugin-a-main-id',
+		});
+		stateManager.setFolderState('plugin-a-folder-id', folder);
+		mockEventManager.getDirtyFiles.mockReturnValue([{ path, type: LocalChangeType.DELETE }]);
+		mockApp.vault.adapter.stat.mockImplementation(async (candidate: string) => {
+			if (candidate === folder) throw new Error('EPERM');
+			return null;
+		});
+
+		await createEngine().performSync();
+
+		expect(mockFileOps.deleteFile.mock.calls.map((call) => call[0])).toEqual(['plugin-a-main-id']);
+		expect(stateManager.getFolderPathById('plugin-a-folder-id')).toBe(folder);
+	});
+
 	it('does not prune a remote folder when the local folder still exists', async () => {
 		stateManager.setLastSyncTime(Date.now());
 		stateManager.setFileState('notes/keep-folder/file.md', {
@@ -633,6 +692,85 @@ describe('SyncEngine deletion permutations', () => {
 			'plugin-b-main-id',
 		]);
 	});
+
+	it.each(['reconcileFromCloud', 'reconcileToCloud'] as const)(
+		'%s leaves tracked state and both sides untouched on cancel',
+		async (reconcile) => {
+			const fromCloud = reconcile === 'reconcileFromCloud';
+			for (const path of ['notes/keep.md', 'stale.md']) {
+				stateManager.setFileState(path, {
+					path,
+					localMtime: 1,
+					remoteHash: 'old-hash',
+					size: 10,
+					remoteModifiedTime: 2,
+					oneDriveId: 'old-' + path,
+				});
+			}
+			stateManager.setFolderState('notes-id', 'notes');
+			stateManager.setDeltaLink('previous-delta', true);
+			stateManager.setObsidianDeltaLink('previous-config-delta');
+			stateManager.setLastSyncTime(123);
+			const before = structuredClone(stateManager.prepareForSave());
+
+			const localFiles = [makeTFile('notes/keep.md', 10), makeTFile('local-only.md', 10)];
+			mockApp.vault.getFiles.mockReturnValue(localFiles);
+			mockApp.vault.getAbstractFileByPath.mockImplementation(
+				(path: string) => localFiles.find((file) => file.path === path) ?? null
+			);
+			mockClient.listAllItems.mockResolvedValue([
+				makeRemoteFile('notes/keep.md', { size: 10 }),
+				makeRemoteFile('remote-only.md'),
+			]);
+			const handler = vi.fn().mockResolvedValue('cancel');
+			const engine = new SyncEngine(
+				mockApp as any,
+				mockFileOps as any,
+				mockClient as any,
+				stateManager,
+				conflictResolver,
+				mockEventManager as any,
+				'.obsidian',
+				{
+					remoteRoot: '/remote/root',
+					getLargeDeleteThreshold: () => 1,
+					largeDeleteWarningHandler: handler,
+					getDeviceSyncFilter: () => ({ excludeFolders: ['excluded'] }),
+				}
+			);
+
+			await expect(engine[reconcile]()).resolves.toBe('cancelled');
+
+			expect(handler).toHaveBeenCalledWith(
+				expect.objectContaining({
+					localDeleteCount: fromCloud ? 1 : 0,
+					remoteDeleteCount: fromCloud ? 0 : 1,
+				})
+			);
+			expect(stateManager.prepareForSave()).toEqual(before);
+			expect(mockClient.getDelta).not.toHaveBeenCalled();
+			expect(mockEventManager.clearDirtyFiles).not.toHaveBeenCalled();
+			for (const operation of Object.values(mockFileOps)) {
+				expect(operation).not.toHaveBeenCalled();
+			}
+			expect(mockApp.fileManager.trashFile).not.toHaveBeenCalled();
+			expect(mockApp.vault.adapter.writeBinary).not.toHaveBeenCalled();
+
+			handler.mockResolvedValue('proceed');
+			await expect(engine[reconcile]()).resolves.toBe('completed');
+
+			expect(stateManager.getFileState('stale.md')).toBeUndefined();
+			expect(stateManager.getFileState('notes/keep.md')?.oneDriveId).toBe('notes/keep.md-id');
+			expect(stateManager.getDeltaLink()).toBe('delta-link-next');
+			if (fromCloud) {
+				expect(mockApp.fileManager.trashFile).toHaveBeenCalledWith(localFiles[1]);
+				expect(mockFileOps.downloadFile).toHaveBeenCalled();
+			} else {
+				expect(mockFileOps.deleteFile).toHaveBeenCalledWith('remote-only.md-id');
+				expect(mockFileOps.uploadFile).toHaveBeenCalled();
+			}
+		}
+	);
 
 	it('clears ghost tracked state before reconcile and drops entries not present in the cloud', async () => {
 		const clearFileStatesSpy = vi.spyOn(stateManager, 'clearFileStates');

@@ -29,10 +29,12 @@ Then reload the plugin in Obsidian.
 
 ## Postmortems
 
-When a bug-fix PR is merged, `.github/workflows/postmortem.yml` opens a tracking
-issue. After a trusted maintainer applies `puppets:approved`, the Puppets
-postmortem profile assigns the coding agent to run
-`.github/skills/postmortem/SKILL.md`: a **5 Whys** root-cause analysis plus a
-**hardening PR** that prevents the whole bug *class* (types/guards/invariants +
-regression and sibling-case tests). To run one by hand, ask Copilot to
-"run the postmortem skill for PR #N". Never merge the hardening PR automatically.
+> [!NOTE]
+> **Postmortems run through Steward.** After each bug-fix merge, the
+> maintainer's Orca bot, Steward, runs the postmortem using
+> `.github/skills/postmortem/SKILL.md`. Codex prepares a hardening PR when
+> warranted, Claude reviews it independently, and Steward posts the writeup on
+> the bug issue. The maintainer merges hardening PRs. The GitHub Actions
+> postmortem workflows remain disabled.
+
+See [Postmortem Process](../docs/POSTMORTEM.md) for the current workflow.

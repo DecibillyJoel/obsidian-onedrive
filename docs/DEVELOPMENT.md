@@ -111,8 +111,14 @@ If there's a merge conflict, the workflow fails with a clear error — resolve t
 
 Maintainer-approved issues may be implemented by repository automation; any generated pull request must still pass normal CI and human review before it can be merged.
 
-## Automated Postmortems
+## Bug-Fix Postmortems
 
-When a bug-fix PR is merged, an automated 5-Whys postmortem + hardening pipeline
-runs. See [Postmortem Process](POSTMORTEM.md) for how it works and the guardrails
-that keep the agent-authored PRs honest.
+> [!NOTE]
+> **Postmortems run through Steward.** After each bug-fix merge, the
+> maintainer's Orca bot, Steward, runs the postmortem using
+> `.github/skills/postmortem/SKILL.md`. Codex prepares a hardening PR when
+> warranted, Claude reviews it independently, and Steward posts the writeup on
+> the bug issue. The maintainer merges hardening PRs. The GitHub Actions
+> postmortem workflows remain disabled.
+
+See [Postmortem Process](POSTMORTEM.md) for the review and publication steps.
