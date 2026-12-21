@@ -24,31 +24,25 @@ export class FileOperations {
 	}
 
 	/**
-	 * Set the OneDrive client (used after reconnection)
-	 */
-	setClient(client: OneDriveClient): void {
-		this.client = client;
-		this.chunkUploader = new ChunkUploader(client);
-	}
-
-	/**
 	 * Upload a file to OneDrive
 	 */
 	async uploadFile(
 		remotePath: string,
 		content: ArrayBuffer,
-		onProgress?: (uploaded: number, total: number) => void
+		onProgress?: (uploaded: number, total: number) => void,
+		ifMatch?: string | null,
+		itemId?: string
 	): Promise<OneDriveItem> {
 		logger.debug('Uploading file:', remotePath);
 
 		// Skip folder checks if experimental setting is enabled (default: ON)
 		// OneDrive auto-creates parent folders on PUT, so this is safe
-		if (!this.skipFolderChecks()) {
+		if (!itemId && !this.skipFolderChecks()) {
 			await this.ensureParentFolder(remotePath);
 		}
 
 		// Upload file
-		return this.chunkUploader.uploadFile(remotePath, content, onProgress);
+		return this.chunkUploader.uploadFile(remotePath, content, onProgress, ifMatch, itemId);
 	}
 
 	/**
@@ -60,20 +54,11 @@ export class FileOperations {
 	}
 
 	/**
-	 * Download file by path
-	 */
-	async downloadFileByPath(remotePath: string): Promise<ArrayBuffer> {
-		logger.debug('Downloading file by path:', remotePath);
-		const item = await this.client.getItemByPath(remotePath);
-		return this.downloadFile(item.id);
-	}
-
-	/**
 	 * Delete a file from OneDrive
 	 */
-	async deleteFile(itemId: string): Promise<void> {
+	async deleteFile(itemId: string, ifMatch?: string): Promise<void> {
 		logger.debug('Deleting file:', itemId);
-		await this.client.deleteItem(itemId);
+		await this.client.deleteItem(itemId, ifMatch);
 	}
 
 	/**
@@ -95,24 +80,6 @@ export class FileOperations {
 	async moveFile(itemId: string, newRemotePath: string): Promise<OneDriveItem> {
 		logger.debug('Moving file:', itemId, 'to', newRemotePath);
 		return this.client.moveItem(itemId, newRemotePath);
-	}
-
-	/**
-	 * List all files recursively
-	 */
-	async listAllFiles(folderPath: string = ''): Promise<OneDriveItem[]> {
-		logger.debug('Listing all files in:', folderPath);
-		const allItems = await this.client.listAllItems(folderPath);
-
-		// Filter to only files (exclude folders)
-		return allItems.filter((item) => !!item.file);
-	}
-
-	/**
-	 * Check if file exists
-	 */
-	async fileExists(remotePath: string): Promise<boolean> {
-		return this.client.itemExists(remotePath);
 	}
 
 	/**
@@ -160,7 +127,9 @@ export class FileOperations {
 			try {
 				await this.client.createFolder(parentPath, folderName);
 			} catch (error) {
-				if (!(await this.client.itemExists(folderPath))) {
+				// A follow-up lookup can establish that a concurrent create succeeded.
+				// If it fails too, keep the original create error for sync classification.
+				if (!(await this.client.itemExists(folderPath).catch(() => false))) {
 					throw error;
 				}
 			}
@@ -191,13 +160,6 @@ export class FileOperations {
 		}
 
 		// Return the item metadata for the leaf folder
-		return this.client.getItemByPath(remotePath);
-	}
-
-	/**
-	 * Get file metadata
-	 */
-	async getFileMetadata(remotePath: string): Promise<OneDriveItem> {
 		return this.client.getItemByPath(remotePath);
 	}
 }

@@ -178,12 +178,10 @@ describe('reloadPlugins', () => {
 		const calls: string[] = [];
 		const manager = makeManager(calls);
 		let deferred: (() => void | Promise<void>) | undefined;
-		vi.spyOn(timerApi, 'setTimeout').mockImplementation(
-			(handler: () => void) => {
-				deferred = handler;
-				return 0;
-			}
-		);
+		vi.spyOn(timerApi, 'setTimeout').mockImplementation((handler: () => void) => {
+			deferred = handler;
+			return 0;
+		});
 		manager.enablePlugin.mockRejectedValue(new Error('enable exploded'));
 		const logError = vi.spyOn(logger, 'error').mockImplementation(() => {
 			throw new Error('log sink exploded');
@@ -222,12 +220,7 @@ describe('reloadPlugins', () => {
 
 		expect(result.reloaded).toEqual(['good']);
 		expect(result.failed).toEqual([{ id: 'bad', error: 'disable exploded' }]);
-		expect(calls).toEqual([
-			'disable:bad',
-			'disable:good',
-			'loadManifests',
-			'enable:good',
-		]);
+		expect(calls).toEqual(['disable:bad', 'disable:good', 'loadManifests', 'enable:good']);
 	});
 
 	it('records nothing for an id whose enable reports it is not installed', async () => {

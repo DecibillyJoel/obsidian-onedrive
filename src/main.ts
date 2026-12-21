@@ -1,6 +1,6 @@
 /**
  * OneDrive Sync Plugin for Obsidian
- * Syncs vault with OneDrive Personal/Consumer accounts using Device Code Flow
+ * Syncs vaults with personal, work, and school OneDrive accounts using Device Code Flow
  */
 
 import { Platform, Plugin, Notice, TFile } from 'obsidian';
@@ -24,10 +24,7 @@ import {
 	validateExcludedSyncFolders,
 	type AdditionalSyncFolderValidation,
 } from './utils/pathUtils';
-import {
-	applyVaultLogHook as applyPluginVaultLogHook,
-	type VaultLogAdapter,
-} from './utils/logManager';
+import { VaultLogWriter } from './utils/logManager';
 import {
 	ensureSelfInCommunityPluginsList as guardCommunityPluginsList,
 	type CommunityPluginsAdapter,
@@ -79,16 +76,7 @@ function isCommunityPluginsAdapter(adapter: unknown): adapter is CommunityPlugin
 	return ['exists', 'read', 'write'].every((key) => typeof candidate[key] === 'function');
 }
 
-function isVaultLogAdapter(adapter: unknown): adapter is VaultLogAdapter {
-	if (!adapter || typeof adapter !== 'object') {
-		return false;
-	}
-
-	const candidate = adapter as Record<string, unknown>;
-	return ['exists', 'mkdir', 'write', 'append'].every(
-		(key) => typeof candidate[key] === 'function'
-	);
-}
+declare const __DEV__: boolean;
 
 /**
  * Main plugin class
@@ -98,10 +86,13 @@ export default class OneDriveSyncPlugin extends Plugin {
 
 	// Core components
 	private tokenStorage: TokenStorage;
+	private vaultLogWriter?: VaultLogWriter;
 	// Undefined when the configured identity can't be resolved (e.g. tenant
 	// account type with no usable tenant ID). We fail closed rather than fall
 	// back to a different authority.
 	private deviceCodeClient?: DeviceCodeFlowClient;
+	private authenticationPromise?: Promise<void>;
+	private deviceCodeModal?: DeviceCodeModal;
 	private authProvider?: OneDriveAuthProvider;
 	private oneDriveClient?: OneDriveClient;
 	private fileOps?: FileOperations;
@@ -110,9 +101,13 @@ export default class OneDriveSyncPlugin extends Plugin {
 	private conflictResolver: ConflictResolver;
 	private conflictQueue?: ConflictQueue;
 	private eventManager?: EventManager;
+	private periodicSyncInterval?: number; // Undefined until periodic sync is configured for this manager.
 
 	// Sync state
 	private isSyncing = false;
+	private isChangingFolder = false;
+	private unloaded = false;
+	private startupSyncTimeout?: number;
 
 	// True while authenticated components are being initialized off the load
 	// path (network calls, sync-engine construction). Used to give a friendlier
@@ -142,6 +137,7 @@ export default class OneDriveSyncPlugin extends Plugin {
 		// us. Without this, the file ping-pongs and we drop off this device
 		// the next time another device's list overwrites ours.
 		await this.ensureSelfInCommunityPluginsList();
+		if (this.unloaded) return;
 
 		// Initialize core components
 		this.tokenStorage = new TokenStorage();
@@ -150,6 +146,9 @@ export default class OneDriveSyncPlugin extends Plugin {
 		this.conflictResolver = new ConflictResolver(this.settings.conflictResolution);
 
 		// Configure logger early so migration logs are captured
+		this.vaultLogWriter = new VaultLogWriter(this.app.vault.adapter, () =>
+			this.buildVaultLogStamp()
+		);
 		this.applyLogLevel();
 		this.applyVaultLogHook();
 
@@ -160,6 +159,7 @@ export default class OneDriveSyncPlugin extends Plugin {
 			this.settings.tokens = undefined;
 			await this.saveData(this.settings);
 		}
+		if (this.unloaded) return;
 		this.syncStateManager.loadState(this.settings.syncState);
 
 		if (this.appFolderConfirmMigrationPending && this.isConnected()) {
@@ -258,13 +258,15 @@ export default class OneDriveSyncPlugin extends Plugin {
 			},
 		});
 
-		this.addCommand({
-			id: 'dev-create-test-conflict',
-			name: t('commands.devCreateTestConflict'),
-			callback: async () => {
-				await this.createTestConflict();
-			},
-		});
+		if (typeof __DEV__ !== 'undefined' && __DEV__) {
+			this.addCommand({
+				id: 'dev-create-test-conflict',
+				name: t('commands.devCreateTestConflict'),
+				callback: async () => {
+					await this.createTestConflict();
+				},
+			});
+		}
 
 		// Register conflict view
 		this.registerView(CONFLICT_VIEW_TYPE, (leaf) => {
@@ -299,78 +301,96 @@ export default class OneDriveSyncPlugin extends Plugin {
 	 * after the plugin is already usable.
 	 */
 	private async initializeAfterLoad(): Promise<void> {
+		if (this.unloaded || !this.tokenStorage.hasTokens() || this.isChangingFolder) {
+			this.isInitializing = false;
+			return;
+		}
+
 		this.isInitializing = true;
 		try {
-			await this.initializeAuthenticatedComponents();
-
-			// The above set up `eventManager`; now start listening + periodic sync,
-			// and schedule the deferred startup sync.
-			if (this.eventManager && this.isSyncConfigured()) {
-				this.eventManager.startListening();
-				this.eventManager.startPeriodicSync(this.settings.syncInterval || 0);
-			}
+			const eventManager = await this.initializeAuthenticatedComponents();
+			if (!eventManager || this.eventManager !== eventManager) return;
 
 			if (this.settings.startupSyncDelay > 0 && this.isSyncConfigured()) {
 				logger.info(`Startup sync scheduled: will run in ${this.settings.startupSyncDelay}s`);
-				timerApi.setTimeout(() => {
+				this.startupSyncTimeout = timerApi.setTimeout(() => {
+					this.startupSyncTimeout = undefined;
 					logger.info('Startup sync delay elapsed — triggering sync');
 					void this.triggerManualSync();
 				}, this.settings.startupSyncDelay * 1000);
 			}
-
-			logger.info('Authenticated initialization completed; event listeners and startup sync scheduled');
 		} finally {
 			this.isInitializing = false;
 		}
 	}
 
 	onunload() {
+		this.unloaded = true;
 		logger.info('Unloading OneDrive Sync plugin');
 		this.hideMobileProgressNotice();
-
-		// Stop event manager
-		if (this.eventManager) {
-			this.eventManager.stopListening();
-		}
-
+		this.cancelAuthentication();
+		this.stopSyncScheduling();
 		logger.info('OneDrive Sync plugin unloaded');
+		logger.setVaultLogHook(null);
+		void this.vaultLogWriter?.flush();
+	}
+
+	private stopSyncScheduling(): void {
+		if (this.startupSyncTimeout !== undefined) {
+			timerApi.clearTimeout(this.startupSyncTimeout);
+			this.startupSyncTimeout = undefined;
+		}
+		this.eventManager?.stopListening();
+		this.eventManager = undefined;
+		this.periodicSyncInterval = undefined;
+		this.syncEngine = undefined;
 	}
 
 	/**
 	 * Initialize authenticated components (API clients, sync engine)
 	 */
-	private async initializeAuthenticatedComponents() {
+	private async initializeAuthenticatedComponents(): Promise<EventManager | undefined> {
+		if (this.unloaded) return undefined;
+		this.stopSyncScheduling();
 		logger.info(`Initializing authenticated components (mode: ${this.settings.accessMode})`);
 
 		if (!this.deviceCodeClient) {
 			// No usable authority for the configured identity — refreshing a token
 			// against the wrong one would fail with an opaque AADSTS error.
-			logger.error('Cannot initialize authenticated components: no auth client for the current settings');
+			logger.error(
+				'Cannot initialize authenticated components: no auth client for the current settings'
+			);
 			new Notice(t('notices.auth.clientInitFailed'));
-			return;
+			return undefined;
 		}
 
 		try {
 			// Initialize auth provider
-			this.authProvider = new OneDriveAuthProvider(
+			const deviceCodeClient = this.deviceCodeClient;
+			const authProvider = new OneDriveAuthProvider(
 				this.tokenStorage,
-				this.deviceCodeClient,
+				deviceCodeClient,
 				async () => {
+					if (this.unloaded || this.authProvider !== authProvider || this.authenticationPromise)
+						return;
 					// Re-authentication callback
 					new Notice(t('notices.auth.expired'));
 					await this.authenticate();
-				}
+				},
+				() => !this.unloaded && this.deviceCodeClient === deviceCodeClient
 			);
+
+			this.authProvider = authProvider;
 
 			// Initialize OneDrive client with access mode
 			this.oneDriveClient = new OneDriveClient(this.authProvider, this.settings.accessMode);
-			this.fileOps = new FileOperations(
-				this.oneDriveClient,
-				() => this.getExperimentalSetting('skipFolderChecks')
+			this.fileOps = new FileOperations(this.oneDriveClient, () =>
+				this.getExperimentalSetting('skipFolderChecks')
 			);
 
 			// Configure shared drive if previously selected
 			if (
+				this.settings.accessMode === OneDriveAccessMode.FULL_ACCESS &&
 				this.settings.remoteDriveId &&
 				this.settings.remoteItemId &&
 				this.settings.remoteRootName
@@ -387,12 +407,17 @@ export default class OneDriveSyncPlugin extends Plugin {
 				);
 			}
 
-			// Initialize event manager — listening starts after initial sync.
+			// Start listening after the sync engine is ready.
 			// Pass syncOnFileChange and the change delay via constructor so they are correct from
 			// the moment the EventManager is constructed, before startListening().
-			this.eventManager = new EventManager(
+			const eventManager = new EventManager(
 				this.app,
 				async () => {
+					// Only the current manager can dispatch sync against the current engine.
+					if (this.eventManager !== eventManager) {
+						logger.debug('Ignoring sync request from a retired event manager');
+						return;
+					}
 					await this.performSync();
 				},
 				this.syncStateManager,
@@ -400,8 +425,9 @@ export default class OneDriveSyncPlugin extends Plugin {
 				this.settings.syncOnFileChange ?? true,
 				this.getFileChangeSyncDelayMs()
 			);
+			this.eventManager = eventManager;
 			// Wire up pull-only mode check
-			this.eventManager.setPullOnlyModeCheck(() => this.getExperimentalSetting('pullOnlyMode'));
+			eventManager.setPullOnlyModeCheck(() => this.getExperimentalSetting('pullOnlyMode'));
 
 			// Initialize conflict queue
 			this.conflictQueue = new ConflictQueue(
@@ -434,17 +460,15 @@ export default class OneDriveSyncPlugin extends Plugin {
 			// remote drive down to the vault folder — not just the shared root.
 			// e.g. "/Documents/ObsidianVaults/JeffBrain" not just "/Documents"
 			let remoteRootOnDrive: string | undefined;
-				if (isShared) {
-					remoteRootOnDrive = this.getFullRemoteDrivePath();
-				} else if (isAppFolder) {
-					// Discover the actual app folder path — the name is set by Azure app
-					// registration and may differ from the hardcoded constant.
-					const appFolderPath = await this.oneDriveClient.resolveAppFolderPath();
-					// Include appFolderSubpath so delta paths get stripped correctly
-					remoteRootOnDrive = remoteRoot
-						? `${appFolderPath}/${remoteRoot}`
-						: appFolderPath;
-				}
+			if (isShared) {
+				remoteRootOnDrive = this.getFullRemoteDrivePath();
+			} else if (isAppFolder) {
+				// Discover the actual app folder path for delta path stripping.
+				const appFolderPath = await this.oneDriveClient.resolveAppFolderPath();
+				remoteRootOnDrive = remoteRoot ? `${appFolderPath}/${remoteRoot}` : appFolderPath;
+			}
+
+			if (this.eventManager !== eventManager) return undefined;
 
 			this.syncEngine = new SyncEngine(
 				this.app,
@@ -467,12 +491,17 @@ export default class OneDriveSyncPlugin extends Plugin {
 					largeDeleteWarningHandler: (info) => this.handleLargeDeleteWarning(info),
 					onProgress: (msg) => this.setSyncProgress(msg),
 					pluginVersion: this.manifest.version,
-					maxConcurrentOperations: this.getExperimentalSetting('maxConcurrentOperations'),
+					getMaxConcurrentOperations: () => this.getExperimentalSetting('maxConcurrentOperations'),
 					useAtomicMoves: () => this.getExperimentalSetting('useAtomicMoves'),
 					isPullOnlyMode: () => this.getExperimentalSetting('pullOnlyMode'),
 					isSyncAllHiddenFiles: () => this.settings.syncAllHiddenFiles,
 				}
 			);
+
+			if (this.isSyncConfigured()) {
+				eventManager.startListening();
+				this.startPeriodicSync(eventManager);
+			}
 
 			// Get user info to display in settings. This is display-only and must
 			// not block initialization (and thus event listeners / startup sync),
@@ -482,10 +511,11 @@ export default class OneDriveSyncPlugin extends Plugin {
 			}
 
 			logger.info('Authenticated components initialized');
+			return eventManager;
 		} catch (error) {
 			logger.error('Failed to initialize authenticated components:', error);
-			new Notice(t('notices.auth.clientInitFailed'));
-			return;
+			if (!this.unloaded) new Notice(t('notices.auth.clientInitFailed'));
+			return undefined;
 		}
 	}
 
@@ -522,7 +552,7 @@ export default class OneDriveSyncPlugin extends Plugin {
 		try {
 			const userInfo = await client.getUserInfo();
 			// Re-check: a disconnect/reconnect may have happened meanwhile.
-			if (!this.settings.connectedUser && this.oneDriveClient === client) {
+			if (!this.unloaded && !this.settings.connectedUser && this.oneDriveClient === client) {
 				this.settings.connectedUser = userInfo;
 				await this.saveSettings();
 				return true;
@@ -577,16 +607,15 @@ export default class OneDriveSyncPlugin extends Plugin {
 	 * presented to a different one.
 	 */
 	async invalidateCredentialsForIdentityChange(): Promise<void> {
+		this.cancelAuthentication();
+		this.deviceCodeClient = undefined;
 		if (!this.tokenStorage.hasTokens() && !this.settings.connectedUser) {
 			return;
 		}
 
 		logger.info('Identity configuration changed — clearing stored credentials');
 
-		this.deviceCodeClient?.cancelPolling();
-		if (this.eventManager) {
-			this.eventManager.stopListening();
-		}
+		this.stopSyncScheduling();
 
 		this.tokenStorage.clearTokens();
 		this.settings.tokens = undefined;
@@ -606,8 +635,6 @@ export default class OneDriveSyncPlugin extends Plugin {
 		this.authProvider = undefined;
 		this.oneDriveClient = undefined;
 		this.fileOps = undefined;
-		this.syncEngine = undefined;
-		this.eventManager = undefined;
 
 		await this.saveSettings();
 		this.updateStatusBar();
@@ -616,9 +643,66 @@ export default class OneDriveSyncPlugin extends Plugin {
 	}
 
 	/**
+	 * Access modes use different OAuth scopes and sync locations.
+	 */
+	async onAccessModeChanged(mode: OneDriveAccessMode): Promise<void> {
+		if (mode === this.settings.accessMode || !this.beginFolderChange()) return;
+		try {
+			const conflictCount =
+				this.conflictQueue?.count ?? this.settings.conflictQueue?.entries.length ?? 0;
+			if (conflictCount > 0) {
+				new Notice(t('notices.sync.resolveConflictsBeforeAccessModeChange'));
+				return;
+			}
+
+			this.cancelAuthentication();
+			this.deviceCodeClient = undefined;
+			this.stopSyncScheduling();
+
+			this.tokenStorage.clearTokens();
+			this.settings.tokens = undefined;
+			this.settings.connectedUser = undefined;
+			this.authProvider = undefined;
+			this.oneDriveClient = undefined;
+			this.fileOps = undefined;
+
+			this.settings.accessMode = mode;
+			this.syncStateManager.clearState();
+			this.resetDeviceSpecificSyncSettings();
+			await this.saveSettings();
+			this.updateStatusBar();
+		} finally {
+			this.isChangingFolder = false;
+		}
+	}
+
+	/**
 	 * Authenticate with OneDrive using Device Code Flow
 	 */
 	async authenticate(): Promise<void> {
+		if (!this.authenticationPromise) {
+			const flow = this.runAuthentication().finally(() => {
+				if (this.authenticationPromise === flow) {
+					this.authenticationPromise = undefined;
+					this.deviceCodeModal?.close();
+					this.deviceCodeModal = undefined;
+				}
+			});
+			this.authenticationPromise = flow;
+		}
+		return this.authenticationPromise;
+	}
+
+	private cancelAuthentication(): void {
+		this.deviceCodeClient?.cancelPolling();
+		this.authenticationPromise = undefined;
+		this.deviceCodeModal?.close();
+		this.deviceCodeModal = undefined;
+	}
+
+	private async runAuthentication(): Promise<void> {
+		if (this.unloaded || this.isChangingFolder) return;
+		let client: DeviceCodeFlowClient | undefined;
 		logger.info('Starting authentication flow');
 
 		try {
@@ -629,20 +713,19 @@ export default class OneDriveSyncPlugin extends Plugin {
 				throw new Error(t('notices.auth.tenantIdRequired'));
 			}
 
-			// Cancel any in-progress polling from a previous auth attempt
-			this.deviceCodeClient?.cancelPolling();
-
 			// Recreate the client so it picks up the current identity settings
-			this.deviceCodeClient = this.buildDeviceCodeClient();
+			client = this.buildDeviceCodeClient();
+			this.deviceCodeClient = client;
 			logger.info(`Authenticating with access mode: ${this.settings.accessMode}`);
 
 			let modalClosed = false;
 			let userCompleted = false;
 
-			const tokenPromise = this.deviceCodeClient.authenticate(
+			const tokenPromise = client.authenticate(
 				(userCode, verificationUri) => {
+					if (this.unloaded || client !== this.deviceCodeClient) return;
 					// Show device code modal
-					const modal = new DeviceCodeModal(
+					this.deviceCodeModal = new DeviceCodeModal(
 						this.app,
 						userCode,
 						verificationUri,
@@ -653,7 +736,7 @@ export default class OneDriveSyncPlugin extends Plugin {
 							modalClosed = true;
 						}
 					);
-					modal.open();
+					this.deviceCodeModal.open();
 				},
 				() => {
 					// Polling callback - user hasn't completed yet
@@ -665,6 +748,7 @@ export default class OneDriveSyncPlugin extends Plugin {
 
 			// Wait for authentication to complete
 			const tokenResponse = await tokenPromise;
+			if (this.unloaded || client !== this.deviceCodeClient) return;
 
 			// Validate refresh_token is present (required for token refresh)
 			if (!tokenResponse.refresh_token) {
@@ -686,14 +770,13 @@ export default class OneDriveSyncPlugin extends Plugin {
 			// Save settings
 			await this.saveSettings();
 
-			// Initialize authenticated components
+			if (this.unloaded || client !== this.deviceCodeClient || !this.tokenStorage.hasTokens())
+				return;
 			await this.initializeAuthenticatedComponents();
+			if (this.unloaded || client !== this.deviceCodeClient || !this.tokenStorage.hasTokens())
+				return;
 
-			// Start event listeners and periodic sync (not started in onload when no tokens exist)
-			if (this.eventManager && this.isSyncConfigured()) {
-				this.eventManager.startListening();
-				this.eventManager.startPeriodicSync(this.settings.syncInterval || 0);
-			} else if (!this.isSyncConfigured()) {
+			if (!this.isSyncConfigured()) {
 				// Whatever the access mode, nothing will ever sync until a target
 				// is chosen — say so rather than reporting a bare success.
 				new Notice(t('notices.sync.selectFolderFirst'));
@@ -705,6 +788,7 @@ export default class OneDriveSyncPlugin extends Plugin {
 			logger.info('Authentication successful');
 			new Notice(t('notices.auth.connectSuccess'));
 		} catch (error) {
+			if (this.unloaded || (client && client !== this.deviceCodeClient)) return;
 			logger.error('Authentication failed:', error);
 			new Notice(
 				t('notices.auth.connectFailed', {
@@ -722,12 +806,11 @@ export default class OneDriveSyncPlugin extends Plugin {
 		logger.info('Disconnecting from OneDrive');
 
 		// Cancel any in-progress auth polling
-		this.deviceCodeClient?.cancelPolling();
+		this.cancelAuthentication();
+		this.deviceCodeClient = undefined;
 
 		// Stop event manager
-		if (this.eventManager) {
-			this.eventManager.stopListening();
-		}
+		this.stopSyncScheduling();
 
 		// Clear tokens
 		this.tokenStorage.clearTokens();
@@ -747,8 +830,6 @@ export default class OneDriveSyncPlugin extends Plugin {
 		this.authProvider = undefined;
 		this.oneDriveClient = undefined;
 		this.fileOps = undefined;
-		this.syncEngine = undefined;
-		this.eventManager = undefined;
 
 		// Save settings
 		await this.saveSettings();
@@ -774,6 +855,11 @@ export default class OneDriveSyncPlugin extends Plugin {
 	 * Trigger manual sync
 	 */
 	async triggerManualSync(): Promise<void> {
+		if (this.unloaded) return;
+		if (this.isChangingFolder) {
+			new Notice(t('notices.sync.initializing'));
+			return;
+		}
 		if (!this.tokenStorage.hasTokens()) {
 			new Notice(t('notices.sync.notConnected'));
 			return;
@@ -785,7 +871,9 @@ export default class OneDriveSyncPlugin extends Plugin {
 		}
 
 		if (!this.syncEngine) {
-			new Notice(t(this.isInitializing ? 'notices.sync.initializing' : 'notices.sync.engineNotInitialized'));
+			new Notice(
+				t(this.isInitializing ? 'notices.sync.initializing' : 'notices.sync.engineNotInitialized')
+			);
 			return;
 		}
 
@@ -806,6 +894,7 @@ export default class OneDriveSyncPlugin extends Plugin {
 	 * Perform sync operation
 	 */
 	private async performSync(): Promise<void> {
+		if (this.unloaded || this.isChangingFolder) return;
 		if (!this.syncEngine) {
 			logger.warn('Sync engine not initialized');
 			return;
@@ -945,66 +1034,69 @@ export default class OneDriveSyncPlugin extends Plugin {
 	 * Stores settings, clears stale sync state, and reconfigures components.
 	 */
 	async onRemoteFolderChanged(selection: FolderSelection): Promise<void> {
-		logger.info('Remote folder changed:', selection);
+		if (!this.beginFolderChange()) return;
+		try {
+			logger.info('Remote folder changed:', selection);
 
-		const oldPath = this.settings.remotePath;
-		const oldDriveId = this.settings.remoteDriveId;
+			const client = this.oneDriveClient;
+			const { path, name, isShared, driveId, itemId, relativePathInShared } = selection;
+			let rootPath: string | undefined;
 
-		this.settings.remotePath = selection.path;
-
-		if (selection.isShared && selection.driveId && selection.itemId) {
-			this.settings.remoteDriveId = selection.driveId;
-			this.settings.remoteItemId = selection.itemId;
-			this.settings.remoteRootName = selection.name;
-			this.settings.remoteRelativePathInShared = selection.relativePathInShared?.replace(/^\/+|\/+$/g, '') || '';
-
-			// Resolve the actual path on the remote drive for delta path stripping
-			if (this.oneDriveClient) {
+			if (isShared && driveId && itemId && client) {
 				try {
-					const resolvedPath = await this.oneDriveClient.resolveSharedFolderPath(
-						selection.driveId,
-						selection.itemId
-					);
-					this.settings.remoteRootPath = resolvedPath;
-					logger.info(`Resolved shared folder path on remote drive: ${resolvedPath}`);
+					rootPath = await client.resolveSharedFolderPath(driveId, itemId);
+					logger.info(`Resolved shared folder path on remote drive: ${rootPath}`);
 				} catch (error) {
 					logger.warn('Could not resolve shared folder path, using name fallback:', error);
-					this.settings.remoteRootPath = `/${selection.name}`;
+					rootPath = `/${name}`;
 				}
 			}
-		} else {
-			this.settings.remoteDriveId = undefined;
-			this.settings.remoteItemId = undefined;
-			this.settings.remoteRootName = undefined;
-			this.settings.remoteRootPath = undefined;
-			this.settings.remoteRelativePathInShared = undefined;
-		}
 
-		// Clear stale sync state when the target folder changes
-		if (oldPath !== selection.path || oldDriveId !== this.settings.remoteDriveId) {
-			this.syncStateManager.clearState();
-			this.resetDeviceSpecificSyncSettings();
-			logger.info('Cleared sync state due to remote folder change');
-		}
+			if (this.unloaded || this.oneDriveClient !== client) return;
+			this.stopSyncScheduling();
 
-		await this.saveSettings();
+			const shared = isShared && !!driveId && !!itemId;
+			const remoteDriveId = shared ? driveId : undefined;
+			const remoteItemId = shared ? itemId : undefined;
+			const remoteRelativePathInShared = shared
+				? relativePathInShared?.replace(/^\/+|\/+$/g, '') || ''
+				: undefined;
+			const changed =
+				this.settings.remotePath !== path ||
+				this.settings.remoteDriveId !== remoteDriveId ||
+				this.settings.remoteItemId !== remoteItemId ||
+				(this.settings.remoteRelativePathInShared || '') !== (remoteRelativePathInShared || '');
 
-		// Reinitialize components with the new folder config
-		if (this.tokenStorage.hasTokens()) {
-			await this.initializeAuthenticatedComponents();
+			this.settings.remotePath = path;
+			this.settings.remoteDriveId = remoteDriveId;
+			this.settings.remoteItemId = remoteItemId;
+			this.settings.remoteRootName = shared ? name : undefined;
+			this.settings.remoteRootPath = rootPath;
+			this.settings.remoteRelativePathInShared = remoteRelativePathInShared;
 
-			if (this.eventManager && this.isSyncConfigured()) {
-				this.eventManager.startListening();
-				this.eventManager.startPeriodicSync(this.settings.syncInterval || 0);
+			// Clear stale sync state when the target folder changes
+			if (changed) {
+				this.syncStateManager.clearState();
+				this.resetDeviceSpecificSyncSettings();
+				logger.info('Cleared sync state due to remote folder change');
 			}
-		}
 
-		new Notice(
-			t(selection.isShared ? 'notices.sync.folderSetShared' : 'notices.sync.folderSet', {
-				path: selection.path,
-			})
-		);
-		new Notice(t('notices.sync.deviceTypeSyncHint'));
+			await this.saveSettings();
+
+			if (this.tokenStorage.hasTokens()) {
+				await this.initializeAuthenticatedComponents();
+			}
+			if (this.unloaded) return;
+
+			new Notice(
+				t(selection.isShared ? 'notices.sync.folderSetShared' : 'notices.sync.folderSet', {
+					path: selection.path,
+				})
+			);
+			new Notice(t('notices.sync.deviceTypeSyncHint'));
+		} finally {
+			this.isChangingFolder = false;
+		}
 	}
 
 	/**
@@ -1022,36 +1114,52 @@ export default class OneDriveSyncPlugin extends Plugin {
 	 * Stores settings, clears stale sync state, and reconfigures components.
 	 */
 	async onAppFolderSubpathChanged(subpath: string): Promise<void> {
-		logger.info('App Folder subpath changed:', subpath);
+		if (!this.beginFolderChange()) return;
+		try {
+			this.stopSyncScheduling();
+			logger.info('App Folder subpath changed:', subpath);
 
-		const oldSubpath = this.settings.appFolderSubpath;
+			const oldSubpath = this.settings.appFolderSubpath;
 
-		// Store the new subpath (strip leading/trailing slashes)
-		this.settings.appFolderSubpath = subpath.replace(/^\/+|\/+$/g, '');
-		this.settings.appFolderSubpathConfirmed = true;
+			// Store the new subpath (strip leading/trailing slashes)
+			this.settings.appFolderSubpath = subpath.replace(/^\/+|\/+$/g, '');
+			this.settings.appFolderSubpathConfirmed = true;
 
-		// Clear sync state when the target folder changes
-		if (oldSubpath !== this.settings.appFolderSubpath) {
-			this.syncStateManager.clearState();
-			this.resetDeviceSpecificSyncSettings();
-			logger.info('Cleared sync state due to App Folder subpath change');
-		}
-
-		await this.saveSettings();
-
-		// Reinitialize components with the new folder config
-		if (this.tokenStorage.hasTokens()) {
-			await this.initializeAuthenticatedComponents();
-
-			if (this.eventManager && this.isSyncConfigured()) {
-				this.eventManager.startListening();
-				this.eventManager.startPeriodicSync(this.settings.syncInterval || 0);
+			// Clear sync state when the target folder changes
+			if (oldSubpath !== this.settings.appFolderSubpath) {
+				this.syncStateManager.clearState();
+				this.resetDeviceSpecificSyncSettings();
+				logger.info('Cleared sync state due to App Folder subpath change');
 			}
+
+			await this.saveSettings();
+
+			if (this.tokenStorage.hasTokens()) {
+				await this.initializeAuthenticatedComponents();
+			}
+			if (this.unloaded) return;
+
+			const displayPath = this.settings.appFolderSubpath || t('settings.syncFolder.appFolderRoot');
+			new Notice(t('notices.sync.folderSet', { path: displayPath }));
+			new Notice(t('notices.sync.deviceTypeSyncHint'));
+		} finally {
+			this.isChangingFolder = false;
+		}
+	}
+
+	private beginFolderChange(): boolean {
+		if (this.unloaded) return false;
+		if (this.isSyncing || this.eventManager?.isSyncInProgress()) {
+			new Notice(t('notices.sync.alreadyInProgress'));
+			return false;
+		}
+		if (this.isChangingFolder) {
+			new Notice(t('notices.sync.initializing'));
+			return false;
 		}
 
-		const displayPath = this.settings.appFolderSubpath || t('settings.syncFolder.appFolderRoot');
-		new Notice(t('notices.sync.folderSet', { path: displayPath }));
-		new Notice(t('notices.sync.deviceTypeSyncHint'));
+		this.isChangingFolder = true;
+		return true;
 	}
 
 	private resetDeviceSpecificSyncSettings(): void {
@@ -1224,11 +1332,7 @@ export default class OneDriveSyncPlugin extends Plugin {
 	 */
 	async loadSettings() {
 		const loaded = ((await this.loadData()) as Partial<PluginSettings>) ?? {};
-		this.settings = Object.assign(
-			{},
-			DEFAULT_SETTINGS,
-			loaded
-		);
+		this.settings = Object.assign({}, DEFAULT_SETTINGS, loaded);
 
 		this.normalizeIdentitySettings();
 		this.settings.syncAllHiddenFiles = loaded.syncAllHiddenFiles === true;
@@ -1246,7 +1350,9 @@ export default class OneDriveSyncPlugin extends Plugin {
 			);
 		}
 		this.settings.additionalSyncFolders = folderValidation.folders;
-		this.settings.excludedSyncFolders = validateExcludedSyncFolders(this.settings.excludedSyncFolders).folders;
+		this.settings.excludedSyncFolders = validateExcludedSyncFolders(
+			this.settings.excludedSyncFolders
+		).folders;
 
 		// Migrate legacy enableDebugLogging boolean → logLevel string
 		const raw = this.settings as unknown as Record<string, unknown>;
@@ -1401,7 +1507,8 @@ export default class OneDriveSyncPlugin extends Plugin {
 	}
 
 	private getConfigSyncToggles(): ConfigSyncToggles {
-		const { syncPluginManifests, syncAppSettings, syncCssSnippets, syncBookmarks, syncPluginData } = this.settings;
+		const { syncPluginManifests, syncAppSettings, syncCssSnippets, syncBookmarks, syncPluginData } =
+			this.settings;
 		return { syncPluginManifests, syncAppSettings, syncCssSnippets, syncBookmarks, syncPluginData };
 	}
 
@@ -1449,7 +1556,7 @@ export default class OneDriveSyncPlugin extends Plugin {
 	}
 
 	async resetSyncToken(): Promise<void> {
-		this.syncStateManager.clearDeltaLink();
+		this.syncStateManager.clearState();
 		await this.saveSettings();
 		new Notice(t('notices.sync.reset'));
 	}
@@ -1461,6 +1568,11 @@ export default class OneDriveSyncPlugin extends Plugin {
 	 * modal. See issue #26.
 	 */
 	async reconcileFromCloud(): Promise<void> {
+		if (this.unloaded) return;
+		if (this.isChangingFolder) {
+			new Notice(t('notices.sync.initializing'));
+			return;
+		}
 		if (!this.tokenStorage.hasTokens()) {
 			new Notice(t('notices.reconcile.notConnected'));
 			return;
@@ -1470,7 +1582,13 @@ export default class OneDriveSyncPlugin extends Plugin {
 			return;
 		}
 		if (!this.syncEngine) {
-			new Notice(t(this.isInitializing ? 'notices.sync.initializing' : 'notices.reconcile.engineNotInitialized'));
+			new Notice(
+				t(
+					this.isInitializing
+						? 'notices.sync.initializing'
+						: 'notices.reconcile.engineNotInitialized'
+				)
+			);
 			return;
 		}
 		if (this.isSyncing || this.eventManager?.isSyncInProgress()) {
@@ -1478,6 +1596,7 @@ export default class OneDriveSyncPlugin extends Plugin {
 			return;
 		}
 		this.isSyncing = true;
+		const previousRetries = this.syncStateManager.getPendingReconcileOperations();
 		try {
 			this.setSyncStatus(SyncStatus.SYNCING);
 			const result = await this.syncEngine.reconcileFromCloud();
@@ -1487,6 +1606,14 @@ export default class OneDriveSyncPlugin extends Plugin {
 			this.setSyncStatus(SyncStatus.IDLE);
 		} catch (error) {
 			this.setSyncStatus(SyncStatus.ERROR);
+			const retries = this.syncStateManager.getPendingReconcileOperations();
+			if (retries.length > 0 && retries !== previousRetries) {
+				try {
+					await this.saveSettings();
+				} catch (saveError) {
+					logger.error('Failed to save reconcile retry state:', saveError);
+				}
+			}
 			throw error;
 		} finally {
 			this.isSyncing = false;
@@ -1500,6 +1627,11 @@ export default class OneDriveSyncPlugin extends Plugin {
 	 * large-delete modal. See issue #165.
 	 */
 	async reconcileToCloud(): Promise<void> {
+		if (this.unloaded) return;
+		if (this.isChangingFolder) {
+			new Notice(t('notices.sync.initializing'));
+			return;
+		}
 		if (!this.tokenStorage.hasTokens()) {
 			new Notice(t('notices.reconcileToCloud.notConnected'));
 			return;
@@ -1509,7 +1641,13 @@ export default class OneDriveSyncPlugin extends Plugin {
 			return;
 		}
 		if (!this.syncEngine) {
-			new Notice(t(this.isInitializing ? 'notices.sync.initializing' : 'notices.reconcileToCloud.engineNotInitialized'));
+			new Notice(
+				t(
+					this.isInitializing
+						? 'notices.sync.initializing'
+						: 'notices.reconcileToCloud.engineNotInitialized'
+				)
+			);
 			return;
 		}
 		if (this.isSyncing || this.eventManager?.isSyncInProgress()) {
@@ -1517,6 +1655,7 @@ export default class OneDriveSyncPlugin extends Plugin {
 			return;
 		}
 		this.isSyncing = true;
+		const previousRetries = this.syncStateManager.getPendingReconcileOperations();
 		try {
 			this.setSyncStatus(SyncStatus.SYNCING);
 			const result = await this.syncEngine.reconcileToCloud();
@@ -1526,6 +1665,14 @@ export default class OneDriveSyncPlugin extends Plugin {
 			this.setSyncStatus(SyncStatus.IDLE);
 		} catch (error) {
 			this.setSyncStatus(SyncStatus.ERROR);
+			const retries = this.syncStateManager.getPendingReconcileOperations();
+			if (retries.length > 0 && retries !== previousRetries) {
+				try {
+					await this.saveSettings();
+				} catch (saveError) {
+					logger.error('Failed to save reconcile retry state:', saveError);
+				}
+			}
 			throw error;
 		} finally {
 			this.isSyncing = false;
@@ -1547,7 +1694,13 @@ export default class OneDriveSyncPlugin extends Plugin {
 			return;
 		}
 		if (!this.syncEngine) {
-			new Notice(t(this.isInitializing ? 'notices.sync.initializing' : 'notices.pluginUpdates.engineNotInitialized'));
+			new Notice(
+				t(
+					this.isInitializing
+						? 'notices.sync.initializing'
+						: 'notices.pluginUpdates.engineNotInitialized'
+				)
+			);
 			return;
 		}
 		if (this.isSyncing || this.eventManager?.isSyncInProgress()) {
@@ -1587,11 +1740,7 @@ export default class OneDriveSyncPlugin extends Plugin {
 				})
 			);
 
-			const reloadResult = await reloadPlugins(
-				this.app,
-				result.updated,
-				this.manifest.id
-			);
+			const reloadResult = await reloadPlugins(this.app, result.updated, this.manifest.id);
 			if (reloadResult.reloaded.length > 0) {
 				new Notice(
 					t('notices.pluginUpdates.reloaded', {
@@ -1635,10 +1784,19 @@ export default class OneDriveSyncPlugin extends Plugin {
 			this.conflictResolver.setStrategy(this.settings.conflictResolution);
 		}
 
-		// Update event manager sync-on-file-change setting
+		// Apply live scheduling settings, including changes to timers already queued.
+		// startupSyncDelay is read separately when scheduling the one-shot startup sync.
 		if (this.eventManager) {
 			this.eventManager.setSyncOnFileChange(this.settings.syncOnFileChange ?? true);
 			this.eventManager.setFileChangeSyncDelay(this.getFileChangeSyncDelayMs());
+			if (
+				this.periodicSyncInterval !== undefined &&
+				this.periodicSyncInterval !== (this.settings.syncInterval || 0) &&
+				this.tokenStorage.hasTokens() &&
+				this.isSyncConfigured()
+			) {
+				this.startPeriodicSync(this.eventManager);
+			}
 		}
 
 		// Update logger level if changed
@@ -1652,6 +1810,12 @@ export default class OneDriveSyncPlugin extends Plugin {
 
 		await this.saveData(this.settings);
 		this.lastSavedSettings = serializedSettings;
+	}
+
+	private startPeriodicSync(eventManager: EventManager): void {
+		const interval = this.settings.syncInterval || 0;
+		eventManager.startPeriodicSync(interval);
+		this.periodicSyncInterval = interval;
 	}
 
 	private getFileChangeSyncDelayMs(): number {
@@ -1671,27 +1835,15 @@ export default class OneDriveSyncPlugin extends Plugin {
 		logger.setLogLevel(level);
 	}
 
-	/**
-	 * Install (or remove) a Logger hook that appends each log line to a
-	 * vault-root daily log file. Files match `_OneDriveSyncLogs-YYYY-MM-DD.md`
-	 * and are explicitly excluded from sync via shouldSyncVaultPath so each
-	 * device keeps its own.
-	 */
 	private applyVaultLogHook(): void {
-		const { adapter } = this.app.vault;
-		if (!isVaultLogAdapter(adapter)) {
+		const writer = this.vaultLogWriter;
+		if (!writer || this.settings.logLevel === 'off') {
 			logger.setVaultLogHook(null);
+			void writer?.flush();
 			return;
 		}
 
-		applyPluginVaultLogHook({
-			enabled: this.settings.logLevel !== 'off',
-			adapter,
-			stamp: this.buildVaultLogStamp(),
-			setVaultLogHook: (hook) => {
-				logger.setVaultLogHook(hook);
-			},
-		});
+		logger.setVaultLogHook((line) => writer.add(line));
 	}
 
 	private buildVaultLogStamp(): string {

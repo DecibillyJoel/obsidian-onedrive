@@ -33,10 +33,21 @@
  */
 
 import { Client } from '@microsoft/microsoft-graph-client';
-import { requestUrl } from 'obsidian';
 import { OneDriveAuthProvider } from '../auth/authProvider';
-import { OneDriveItem, OneDriveUser, OneDriveError, OneDriveAccessMode, DeltaResponse } from '../types';
+import {
+	OneDriveItem,
+	OneDriveUser,
+	OneDriveError,
+	OneDriveAccessMode,
+	DeltaResponse,
+} from '../types';
 import { logger } from '../utils/logger';
+import {
+	extractStatusCode,
+	oneDriveHttpError,
+	requestOneDriveUrl,
+	wrapOneDriveError,
+} from '../utils/errors';
 import { retryWithBackoff } from '../utils/retry';
 import { encodePathForGraph, stripGraphPrefix } from '../utils/pathUtils';
 import { ONEDRIVE_PATHS, SYNC_CONFIG } from '../constants';
@@ -58,7 +69,7 @@ type GraphUserResponse = Pick<OneDriveUser, 'id' | 'displayName' | 'mail' | 'use
 export class OneDriveClient {
 	private client: Client;
 	private authProvider: OneDriveAuthProvider;
-	private accessMode: OneDriveAccessMode;
+	private readonly accessMode: OneDriveAccessMode;
 
 	// Shared/mounted folder support
 	private remoteDriveId?: string;
@@ -72,7 +83,10 @@ export class OneDriveClient {
 	// Item id of the App Folder, resolved on first use (see folderChildrenEndpoint)
 	private appRootId?: string;
 
-	constructor(authProvider: OneDriveAuthProvider, accessMode: OneDriveAccessMode = OneDriveAccessMode.APP_FOLDER) {
+	constructor(
+		authProvider: OneDriveAuthProvider,
+		accessMode: OneDriveAccessMode = OneDriveAccessMode.APP_FOLDER
+	) {
 		this.authProvider = authProvider;
 		this.accessMode = accessMode;
 		this.client = Client.initWithMiddleware({
@@ -82,7 +96,7 @@ export class OneDriveClient {
 	}
 
 	/**
-	 * Configure the client for a shared/mounted folder on a different drive.
+	 * Configure a Full Access client for a shared/mounted folder on a different drive.
 	 *
 	 * @param driveId  - The remote drive ID (owner's drive)
 	 * @param itemId   - The item ID of the shared root folder on that drive
@@ -91,11 +105,17 @@ export class OneDriveClient {
 	 *                       (empty string when the vault IS the shared root)
 	 */
 	setRemoteDrive(driveId: string, itemId: string, rootName: string, relativePath = ''): void {
+		if (this.accessMode !== OneDriveAccessMode.FULL_ACCESS) {
+			throw new Error('Shared drives require Full Access mode');
+		}
+
 		this.remoteDriveId = driveId;
 		this.remoteItemId = itemId;
 		this.remoteRootName = rootName;
 		this.relativePathInShared = relativePath.replace(/^\/+|\/+$/g, '');
-		logger.info(`Configured shared drive: driveId=${driveId}, itemId=${itemId}, rootName=${rootName}, relativePath=${this.relativePathInShared || '(root)'}`);
+		logger.info(
+			`Configured shared drive: driveId=${driveId}, itemId=${itemId}, rootName=${rootName}, relativePath=${this.relativePathInShared || '(root)'}`
+		);
 	}
 
 	/**
@@ -124,7 +144,9 @@ export class OneDriveClient {
 			// "Jeff Documents/ObsidianVaults/JeffBrain", relative is
 			// "ObsidianVaults/JeffBrain"
 			const fullPath = this.relativePathInShared
-				? (cleanPath ? `${this.relativePathInShared}/${cleanPath}` : this.relativePathInShared)
+				? cleanPath
+					? `${this.relativePathInShared}/${cleanPath}`
+					: this.relativePathInShared
 				: cleanPath;
 			const encodedPath = fullPath ? encodePathForGraph(fullPath) : '';
 			if (!encodedPath) {
@@ -132,9 +154,7 @@ export class OneDriveClient {
 				return suffix ? `${base}/${suffix}` : base;
 			}
 			// Nested path within shared folder
-			return suffix
-				? `${base}:/${encodedPath}:/${suffix}`
-				: `${base}:/${encodedPath}`;
+			return suffix ? `${base}:/${encodedPath}:/${suffix}` : `${base}:/${encodedPath}`;
 		}
 
 		const encodedPath = cleanPath ? encodePathForGraph(cleanPath) : '';
@@ -144,9 +164,7 @@ export class OneDriveClient {
 			if (!encodedPath) {
 				return suffix ? `${base}/${suffix}` : base;
 			}
-			return suffix
-				? `${base}:/${encodedPath}:/${suffix}`
-				: `${base}:/${encodedPath}`;
+			return suffix ? `${base}:/${encodedPath}:/${suffix}` : `${base}:/${encodedPath}`;
 		}
 
 		// Full access mode (non-shared)
@@ -154,9 +172,7 @@ export class OneDriveClient {
 		if (!encodedPath) {
 			return suffix ? `${base}/${suffix}` : base;
 		}
-		return suffix
-			? `${base}:/${encodedPath}:/${suffix}`
-			: `${base}:/${encodedPath}`;
+		return suffix ? `${base}:/${encodedPath}:/${suffix}` : `${base}:/${encodedPath}`;
 	}
 
 	/**
@@ -223,9 +239,7 @@ export class OneDriveClient {
 			return fullPath;
 		} catch (error) {
 			logger.error('Failed to resolve shared folder path:', error);
-			throw new OneDriveError(
-				`Failed to resolve shared folder: ${error instanceof Error ? error.message : 'Unknown error'}`
-			);
+			throw wrapOneDriveError('Failed to resolve shared folder', error);
 		}
 	}
 
@@ -246,9 +260,7 @@ export class OneDriveClient {
 			};
 		} catch (error) {
 			logger.error('Failed to get user info:', error);
-			throw new OneDriveError(
-				`Failed to get user info: ${error instanceof Error ? error.message : 'Unknown error'}`
-			);
+			throw wrapOneDriveError('Failed to get user info', error);
 		}
 	}
 
@@ -281,17 +293,13 @@ export class OneDriveClient {
 			return await this.getGraph<OneDriveItem>(endpoint);
 		} catch (error) {
 			logger.error(`Failed to get item at path ${path}:`, error);
-			const graphError =
-				error && typeof error === 'object'
-					? (error as { statusCode?: unknown; code?: unknown })
-					: undefined;
-			const statusCode =
-				typeof graphError?.statusCode === 'number' ? graphError.statusCode : undefined;
-			const code = typeof graphError?.code === 'string' ? graphError.code : undefined;
-			throw new OneDriveError(
-				`Failed to get item: ${error instanceof Error ? error.message : 'Unknown error'}`
-			);
+			throw wrapOneDriveError('Failed to get item', error);
 		}
+	}
+
+	/** Get file metadata through the active drive's item ID endpoint. */
+	async getItemById(itemId: string): Promise<OneDriveItem> {
+		return this.getGraph<OneDriveItem>(this.getItemEndpoint(itemId));
 	}
 
 	/**
@@ -305,9 +313,7 @@ export class OneDriveClient {
 			return await this.getAllPages(apiPath);
 		} catch (error) {
 			logger.error(`Failed to list folder ${folderPath}:`, error);
-			throw new OneDriveError(
-				`Failed to list folder: ${error instanceof Error ? error.message : 'Unknown error'}`
-			);
+			throw wrapOneDriveError('Failed to list folder', error);
 		}
 	}
 
@@ -322,7 +328,11 @@ export class OneDriveClient {
 		sharedItemId?: string,
 		relativePathInShared?: string
 	): Promise<OneDriveItem[]> {
-		logger.debug('Listing folders for picker:', { folderPath, sharedDriveId, relativePathInShared });
+		logger.debug('Listing folders for picker:', {
+			folderPath,
+			sharedDriveId,
+			relativePathInShared,
+		});
 
 		try {
 			let apiPath: string;
@@ -353,9 +363,7 @@ export class OneDriveClient {
 			return items.filter((item) => item.folder || item.remoteItem?.folder);
 		} catch (error) {
 			logger.error(`Failed to list folders for picker at ${folderPath}:`, error);
-			throw new OneDriveError(
-				`Failed to list folders: ${error instanceof Error ? error.message : 'Unknown error'}`
-			);
+			throw wrapOneDriveError('Failed to list folders', error);
 		}
 	}
 
@@ -382,9 +390,7 @@ export class OneDriveClient {
 			return items.filter((item) => item.folder);
 		} catch (error) {
 			logger.error(`Failed to list App Folder subfolders at ${folderPath}:`, error);
-			throw new OneDriveError(
-				`Failed to list folders: ${error instanceof Error ? error.message : 'Unknown error'}`
-			);
+			throw wrapOneDriveError('Failed to list folders', error);
 		}
 	}
 
@@ -438,9 +444,7 @@ export class OneDriveClient {
 			}
 
 			logger.error(`Failed to create folder ${folderPath}/${folderName}:`, error);
-			throw new OneDriveError(
-				`Failed to create folder: ${error instanceof Error ? error.message : 'Unknown error'}`
-			);
+			throw wrapOneDriveError('Failed to create folder', error);
 		}
 	}
 
@@ -455,8 +459,7 @@ export class OneDriveClient {
 	 * and the other access modes are unaffected.
 	 */
 	private async folderChildrenEndpoint(folderPath: string): Promise<string> {
-		const isAppFolder =
-			this.accessMode === OneDriveAccessMode.APP_FOLDER && !this.isSharedDrive();
+		const isAppFolder = this.accessMode === OneDriveAccessMode.APP_FOLDER && !this.isSharedDrive();
 		if (!isAppFolder) {
 			return this.buildEndpoint(folderPath, 'children');
 		}
@@ -480,22 +483,26 @@ export class OneDriveClient {
 	/**
 	 * Delete an item
 	 */
-	async deleteItem(itemId: string): Promise<void> {
+	async deleteItem(itemId: string, ifMatch?: string): Promise<void> {
 		logger.debug('Deleting item:', itemId);
 
 		try {
-			await retryWithBackoff(() => this.client.api(this.getItemEndpoint(itemId)).delete());
+			await retryWithBackoff(() => {
+				const request = this.client.api(this.getItemEndpoint(itemId));
+				if (ifMatch) request.header('If-Match', ifMatch);
+				return request.delete();
+			});
 			logger.debug('Item deleted successfully');
 		} catch (error) {
 			// 404 means the item is already gone — that's the outcome we wanted
-			if (this.isItemNotFoundError(error)) {
+			if (extractStatusCode(error) === 404) {
 				logger.debug(`Item ${itemId} already deleted (404) — treating as success`);
 				return;
 			}
-			logger.error(`Failed to delete item ${itemId}:`, error);
-			throw new OneDriveError(
-				`Failed to delete item: ${error instanceof Error ? error.message : 'Unknown error'}`
-			);
+			if (!ifMatch || extractStatusCode(error) !== 412) {
+				logger.error(`Failed to delete item ${itemId}:`, error);
+			}
+			throw wrapOneDriveError('Failed to delete item', error);
 		}
 	}
 
@@ -535,17 +542,16 @@ export class OneDriveClient {
 				patchBody.parentReference = { id: rootItem.id };
 			}
 
-			const result = await retryWithBackoff<OneDriveItem>(() =>
-				this.client.api(this.getItemEndpoint(itemId)).patch(patchBody) as Promise<OneDriveItem>
+			const result = await retryWithBackoff<OneDriveItem>(
+				() =>
+					this.client.api(this.getItemEndpoint(itemId)).patch(patchBody) as Promise<OneDriveItem>
 			);
 
 			logger.info(`Moved item ${itemId} to ${newPath}`);
 			return result;
 		} catch (error) {
 			logger.error(`Failed to move item ${itemId} to ${newPath}:`, error);
-			throw new OneDriveError(
-				`Failed to move item: ${error instanceof Error ? error.message : 'Unknown error'}`
-			);
+			throw wrapOneDriveError('Failed to move item', error);
 		}
 	}
 
@@ -570,23 +576,25 @@ export class OneDriveClient {
 				return await this.downloadFileInChunks(downloadUrl, item.size);
 			}
 
-			// Use requestUrl for binary download (no auth header needed - it's in the URL)
-			const response = await requestUrl({
-				url: downloadUrl,
-				method: 'GET',
-				throw: false,
+			return await retryWithBackoff(async () => {
+				const response = await requestOneDriveUrl({
+					url: downloadUrl,
+					method: 'GET',
+					throw: false,
+				});
+
+				if (response.status < 200 || response.status >= 300) {
+					throw oneDriveHttpError(
+						`HTTP ${response.status}: ${response.text || 'Request failed'}`,
+						response
+					);
+				}
+
+				return response.arrayBuffer;
 			});
-
-			if (response.status < 200 || response.status >= 300) {
-				throw new Error(`HTTP ${response.status}: ${response.text || 'Request failed'}`);
-			}
-
-			return response.arrayBuffer;
 		} catch (error) {
 			logger.error(`Failed to download file ${itemId}:`, error);
-			throw new OneDriveError(
-				`Failed to download file: ${error instanceof Error ? error.message : 'Unknown error'}`
-			);
+			throw wrapOneDriveError('Failed to download file', error);
 		}
 	}
 
@@ -608,7 +616,7 @@ export class OneDriveClient {
 			const end = Math.min(position + chunkSize, fileSize) - 1;
 
 			const chunk = await retryWithBackoff(async () => {
-				const response = await requestUrl({
+				const response = await requestOneDriveUrl({
 					url: downloadUrl,
 					method: 'GET',
 					headers: { Range: `bytes=${position}-${end}` },
@@ -616,7 +624,10 @@ export class OneDriveClient {
 				});
 
 				if (response.status !== 206 && response.status !== 200) {
-					throw new Error(`HTTP ${response.status}: ${response.text || 'Request failed'}`);
+					throw oneDriveHttpError(
+						`HTTP ${response.status}: ${response.text || 'Request failed'}`,
+						response
+					);
 				}
 
 				return response.arrayBuffer;
@@ -643,8 +654,9 @@ export class OneDriveClient {
 		try {
 			await this.getItemByPath(path);
 			return true;
-		} catch {
-			return false;
+		} catch (error) {
+			if (extractStatusCode(error) === 404) return false;
+			throw error;
 		}
 	}
 
@@ -659,7 +671,11 @@ export class OneDriveClient {
 	 *                When the scoped folder does not yet exist remotely the call returns an empty
 	 *                result so the first sync can proceed and later create it via upload.
 	 */
-	async getDelta(deltaLink?: string, remotePath?: string, subPath?: string): Promise<DeltaResponse> {
+	async getDelta(
+		deltaLink?: string,
+		remotePath?: string,
+		subPath?: string
+	): Promise<DeltaResponse> {
 		logger.debug('Getting delta changes', { hasDeltaLink: !!deltaLink, remotePath, subPath });
 
 		const allItems: OneDriveItem[] = [];
@@ -680,7 +696,9 @@ export class OneDriveClient {
 				// root to the vault folder (empty when vault IS the shared root)
 				const relPrefix = this.relativePathInShared;
 				const fullSub = relPrefix
-					? (cleanSubPath ? `${relPrefix}/${cleanSubPath}` : relPrefix)
+					? cleanSubPath
+						? `${relPrefix}/${cleanSubPath}`
+						: relPrefix
 					: cleanSubPath;
 				if (fullSub) {
 					const encoded = encodePathForGraph(fullSub);
@@ -747,17 +765,21 @@ export class OneDriveClient {
 
 			// If the delta token is invalid/expired, do a full resync
 			const msg = error instanceof Error ? error.message.toLowerCase() : '';
-			const gone = error && typeof error === 'object' && 'statusCode' in error && error.statusCode === 410;
-			if (deltaLink &&
-				(gone || msg.includes('resyncrequired') || msg.includes('resync required') || msg.includes('invalidtoken'))) {
+			const gone =
+				error && typeof error === 'object' && 'statusCode' in error && error.statusCode === 410;
+			if (
+				deltaLink &&
+				(gone ||
+					msg.includes('resyncrequired') ||
+					msg.includes('resync required') ||
+					msg.includes('invalidtoken'))
+			) {
 				logger.warn('Delta token expired, performing full resync');
-				return { ...await this.getDelta(undefined, remotePath, subPath), resynced: true };
+				return { ...(await this.getDelta(undefined, remotePath, subPath)), resynced: true };
 			}
 
 			logger.error('Failed to get delta:', error);
-			throw new OneDriveError(
-				`Failed to get delta: ${error instanceof Error ? error.message : 'Unknown error'}`
-			);
+			throw wrapOneDriveError('Failed to get delta', error);
 		}
 	}
 
@@ -772,7 +794,10 @@ export class OneDriveClient {
 			if (err.statusCode === 404) return true;
 			if (err.code === 'itemNotFound') return true;
 		}
-		if (error instanceof Error && /itemNotFound|404|resource could not be found/i.test(error.message)) {
+		if (
+			error instanceof Error &&
+			/itemNotFound|404|resource could not be found/i.test(error.message)
+		) {
 			return true;
 		}
 		return false;

@@ -283,8 +283,11 @@ describe('EventManager', () => {
 
 		it('queues delete for tracked config files removed by raw events', async () => {
 			const configPath = '.obsidian/app.json';
-			eventManager = new EventManager(mockApp as any, onSyncTriggered, stateManager, (path) =>
-				path === configPath
+			eventManager = new EventManager(
+				mockApp as any,
+				onSyncTriggered,
+				stateManager,
+				(path) => path === configPath
 			);
 			eventManager.startListening();
 			eventManager.markInitialSyncDone();
@@ -303,8 +306,11 @@ describe('EventManager', () => {
 
 		it('ignores raw deletes for untracked config files that are already gone', async () => {
 			const configPath = '.obsidian/app.json';
-			eventManager = new EventManager(mockApp as any, onSyncTriggered, stateManager, (path) =>
-				path === configPath
+			eventManager = new EventManager(
+				mockApp as any,
+				onSyncTriggered,
+				stateManager,
+				(path) => path === configPath
 			);
 			eventManager.startListening();
 			eventManager.markInitialSyncDone();
@@ -320,8 +326,11 @@ describe('EventManager', () => {
 
 		it('queues modify for tracked config files changed by raw events', async () => {
 			const configPath = '.obsidian/app.json';
-			eventManager = new EventManager(mockApp as any, onSyncTriggered, stateManager, (path) =>
-				path === configPath
+			eventManager = new EventManager(
+				mockApp as any,
+				onSyncTriggered,
+				stateManager,
+				(path) => path === configPath
 			);
 			eventManager.startListening();
 			eventManager.markInitialSyncDone();
@@ -330,7 +339,12 @@ describe('EventManager', () => {
 				localMtime: 100,
 				size: 10,
 			});
-			mockApp.vault.adapter.stat.mockResolvedValue({ type: 'file', mtime: 200, size: 12, ctime: 0 });
+			mockApp.vault.adapter.stat.mockResolvedValue({
+				type: 'file',
+				mtime: 200,
+				size: 12,
+				ctime: 0,
+			});
 
 			eventCallbacks.raw(configPath);
 			await Promise.resolve();
@@ -483,9 +497,7 @@ describe('EventManager', () => {
 			eventCallbacks.rename(renamed, 'Untitled');
 
 			const dirty = eventManager.getDirtyFiles();
-			expect(dirty).toEqual([
-				{ path: 'MyFolder', type: LocalChangeType.FOLDER_CREATE },
-			]);
+			expect(dirty).toEqual([{ path: 'MyFolder', type: LocalChangeType.FOLDER_CREATE }]);
 		});
 
 		it('emits FOLDER_RENAME for a tracked folder rename', () => {
@@ -512,9 +524,7 @@ describe('EventManager', () => {
 			eventCallbacks.rename(renamed, 'Untitled');
 
 			const dirty = eventManager.getDirtyFiles();
-			expect(dirty).toEqual([
-				{ path: 'MyFolder', type: LocalChangeType.FOLDER_CREATE },
-			]);
+			expect(dirty).toEqual([{ path: 'MyFolder', type: LocalChangeType.FOLDER_CREATE }]);
 		});
 
 		it('schedules sync on folder delete', async () => {
@@ -584,6 +594,21 @@ describe('EventManager', () => {
 			expect(onSyncTriggered).toHaveBeenCalledTimes(2);
 		});
 
+		it('drops a queued follow-up sync when stopped during a running sync', async () => {
+			const deferred = createDeferred();
+			onSyncTriggered.mockReturnValueOnce(deferred.promise);
+			eventManager.startListening();
+			const runningSync = eventManager.triggerManualSync();
+			eventCallbacks.modify(makeTFile('changed.md', 100));
+
+			eventManager.stopListening();
+			deferred.resolve();
+			await runningSync;
+			await vi.runOnlyPendingTimersAsync();
+
+			expect(onSyncTriggered).toHaveBeenCalledOnce();
+		});
+
 		it('still tracks dirty files but does not schedule sync when syncOnFileChange is disabled', async () => {
 			eventManager.startListening();
 			eventManager.setSyncOnFileChange(false);
@@ -597,6 +622,20 @@ describe('EventManager', () => {
 				{ path: 'test.md', type: LocalChangeType.MODIFY },
 			]);
 			expect(onSyncTriggered).not.toHaveBeenCalled();
+		});
+
+		it('cancels a pending auto-sync when disabled and keeps the dirty file', async () => {
+			eventManager.startListening();
+			eventManager.setFileChangeSyncDelay(1000);
+			eventCallbacks.modify(makeTFile('test.md', 100));
+
+			eventManager.setSyncOnFileChange(false);
+			await vi.advanceTimersByTimeAsync(1000);
+
+			expect(onSyncTriggered).not.toHaveBeenCalled();
+			expect(eventManager.getDirtyFiles()).toEqual([
+				{ path: 'test.md', type: LocalChangeType.MODIFY },
+			]);
 		});
 
 		it('schedules sync after re-enabling syncOnFileChange', async () => {
@@ -630,9 +669,7 @@ describe('EventManager', () => {
 				await vi.advanceTimersByTimeAsync(200);
 				expect(onSyncTriggered).not.toHaveBeenCalled();
 				// dirty file is still tracked
-				expect(em.getDirtyFiles()).toEqual([
-					{ path: 'test.md', type: LocalChangeType.MODIFY },
-				]);
+				expect(em.getDirtyFiles()).toEqual([{ path: 'test.md', type: LocalChangeType.MODIFY }]);
 			});
 
 			it('does not auto-sync on create when constructed with syncOnFileChange=false', async () => {
@@ -647,9 +684,7 @@ describe('EventManager', () => {
 				eventCallbacks.create(makeTFile('new.md', 100));
 				await vi.advanceTimersByTimeAsync(200);
 				expect(onSyncTriggered).not.toHaveBeenCalled();
-				expect(em.getDirtyFiles()).toEqual([
-					{ path: 'new.md', type: LocalChangeType.CREATE },
-				]);
+				expect(em.getDirtyFiles()).toEqual([{ path: 'new.md', type: LocalChangeType.CREATE }]);
 			});
 
 			it('does not auto-sync on delete when constructed with syncOnFileChange=false', async () => {
@@ -664,9 +699,7 @@ describe('EventManager', () => {
 				eventCallbacks.delete(makeTFile('gone.md', 100));
 				await vi.advanceTimersByTimeAsync(200);
 				expect(onSyncTriggered).not.toHaveBeenCalled();
-				expect(em.getDirtyFiles()).toEqual([
-					{ path: 'gone.md', type: LocalChangeType.DELETE },
-				]);
+				expect(em.getDirtyFiles()).toEqual([{ path: 'gone.md', type: LocalChangeType.DELETE }]);
 			});
 
 			it('does not auto-sync on rename when constructed with syncOnFileChange=false', async () => {
@@ -706,7 +739,9 @@ describe('EventManager', () => {
 			it('keeps a newer event already queued for the same path', () => {
 				eventManager.addDirtyFile('Old', 'create');
 				eventManager.requeueChanges([{ path: 'Old', type: LocalChangeType.FOLDER_DELETE }]);
-				expect(eventManager.getDirtyFiles()).toEqual([{ path: 'Old', type: LocalChangeType.CREATE }]);
+				expect(eventManager.getDirtyFiles()).toEqual([
+					{ path: 'Old', type: LocalChangeType.CREATE },
+				]);
 			});
 		});
 
@@ -745,6 +780,28 @@ describe('EventManager', () => {
 				expect(onSyncTriggered).toHaveBeenCalledTimes(1);
 			});
 
+			it.each([2000, 8000])(
+				'applies a new delay of %i ms to an already pending sync',
+				async (delay) => {
+					eventManager.startListening();
+					eventManager.setFileChangeSyncDelay(5000);
+					eventCallbacks.modify(makeTFile('test.md', 100));
+					await vi.advanceTimersByTimeAsync(1000);
+
+					eventManager.setFileChangeSyncDelay(delay);
+					await vi.advanceTimersByTimeAsync(delay - 1001);
+					expect(onSyncTriggered).not.toHaveBeenCalled();
+
+					eventManager.setFileChangeSyncDelay(delay); // An unrelated save reapplies the same value.
+					await vi.advanceTimersByTimeAsync(1);
+					expect(onSyncTriggered).toHaveBeenCalledTimes(1);
+
+					eventManager.setFileChangeSyncDelay(1000);
+					await vi.advanceTimersByTimeAsync(10000);
+					expect(onSyncTriggered).toHaveBeenCalledTimes(1);
+				}
+			);
+
 			it('applies a delay changed at runtime to the next scheduled sync', async () => {
 				eventManager.startListening();
 				eventManager.setFileChangeSyncDelay(2000);
@@ -757,7 +814,6 @@ describe('EventManager', () => {
 				expect(onSyncTriggered).toHaveBeenCalledTimes(1);
 			});
 		});
-
 	}); // end describe('sync scheduling')
 
 	describe('periodic sync', () => {

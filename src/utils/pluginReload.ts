@@ -46,10 +46,7 @@ function getPluginManager(app: App): PluginManager | null {
  * The function awaits each manager call in turn. Returns false when
  * `enablePlugin` reports that the plugin is not installed.
  */
-async function reloadOne(
-	plugins: PluginManager,
-	id: string
-): Promise<boolean> {
+async function reloadOne(plugins: PluginManager, id: string): Promise<boolean> {
 	await plugins.disablePlugin(id);
 	await plugins.loadManifests();
 	const enabled = await plugins.enablePlugin(id);
@@ -104,9 +101,7 @@ export async function reloadPlugins(
 		timerApi.setTimeout(() => {
 			void reloadOne(plugins, selfId).catch((error: unknown) => {
 				try {
-					logger.error(
-						`Failed to reload plugin ${selfId}: ${describeError(error)}`
-					);
+					logger.error(`Failed to reload plugin ${selfId}: ${describeError(error)}`);
 				} catch {
 					// A throwing log call must not become an unhandled rejection.
 				}

@@ -6,7 +6,6 @@ vi.mock('../../../src/utils/logger', () => ({
 		info: vi.fn(),
 		warn: vi.fn(),
 		error: vi.fn(),
-		setDebugMode: vi.fn(),
 		enableFileLogging: vi.fn(),
 		setVaultLogHook: vi.fn(),
 	},
@@ -23,6 +22,7 @@ import {
 	ConflictResolutionStrategy,
 	LocalChangeType,
 	OneDriveItem,
+	type SyncEngineOptions,
 } from '../../../src/types';
 
 function makeRemoteItem(
@@ -121,12 +121,16 @@ function buildFolderTree(folderPaths: string[], filePaths: string[]) {
 		return folder;
 	};
 
-	for (const folderPath of [...folderPaths].sort((a, b) => a.split('/').length - b.split('/').length)) {
+	for (const folderPath of [...folderPaths].sort(
+		(a, b) => a.split('/').length - b.split('/').length
+	)) {
 		ensureFolder(folderPath);
 	}
 
 	for (const filePath of filePaths) {
-		const parentPath = filePath.includes('/') ? filePath.substring(0, filePath.lastIndexOf('/')) : '';
+		const parentPath = filePath.includes('/')
+			? filePath.substring(0, filePath.lastIndexOf('/'))
+			: '';
 		const parent = ensureFolder(parentPath);
 		const file = makeTFile(filePath, 10, Date.now());
 		parent.children.push(file);
@@ -177,7 +181,10 @@ describe('SyncEngine deletion permutations', () => {
 		addDirtyFile: Mock;
 	};
 
-	const createEngine = (shouldSyncPath: (path: string) => boolean = () => true) =>
+	const createEngine = (
+		shouldSyncPath: (path: string) => boolean = () => true,
+		options: Partial<SyncEngineOptions> = {}
+	) =>
 		new SyncEngine(
 			mockApp as any,
 			mockFileOps as any,
@@ -189,6 +196,7 @@ describe('SyncEngine deletion permutations', () => {
 			{
 				remoteRoot: '/remote/root',
 				shouldSyncPath,
+				...options,
 			}
 		);
 
@@ -237,7 +245,8 @@ describe('SyncEngine deletion permutations', () => {
 	it.each([
 		{ syncAppSettings: true, expectedDeletes: ['config-conflict-id'] },
 		{ syncAppSettings: false, expectedDeletes: [] },
-	])('handles a locally deleted config conflict copy with app settings sync set to $syncAppSettings',
+	])(
+		'handles a locally deleted config conflict copy with app settings sync set to $syncAppSettings',
 		async ({ syncAppSettings, expectedDeletes }) => {
 			const path = '.obsidian/app (conflict 2026-05-25 12-30-45).json';
 			stateManager.setLastSyncTime(Date.now());
@@ -436,6 +445,7 @@ describe('SyncEngine deletion permutations', () => {
 			size: 10,
 			remoteModifiedTime: 2,
 			oneDriveId: 'config-id',
+			remoteETag: '"config-v1"',
 		});
 		mockEventManager.getDirtyFiles.mockReturnValue([
 			{ path: configPath, type: LocalChangeType.MODIFY },
@@ -474,10 +484,10 @@ describe('SyncEngine deletion permutations', () => {
 	});
 
 	it('keeps a cloud-deleted folder when untracked local files still remain inside it', async () => {
-		const tree = buildFolderTree(['notes/deleted-folder'], [
-			'notes/deleted-folder/tracked.md',
-			'notes/deleted-folder/untracked.md',
-		]);
+		const tree = buildFolderTree(
+			['notes/deleted-folder'],
+			['notes/deleted-folder/tracked.md', 'notes/deleted-folder/untracked.md']
+		);
 		stateManager.setLastSyncTime(Date.now());
 		stateManager.setDeltaLink('prev-delta');
 		stateManager.setFolderState('deleted-folder-id', 'notes/deleted-folder');
@@ -490,7 +500,13 @@ describe('SyncEngine deletion permutations', () => {
 			oneDriveId: 'tracked-file-id',
 		});
 		mockClient.getDelta.mockResolvedValue({
-			items: [{ id: 'deleted-folder-id', deleted: { state: 'deleted' }, folder: { childCount: 0 } } as any],
+			items: [
+				{
+					id: 'deleted-folder-id',
+					deleted: { state: 'deleted' },
+					folder: { childCount: 0 },
+				} as any,
+			],
 			deltaLink: 'delta-link-next',
 		});
 		mockApp.vault.getRoot.mockReturnValue(tree.root);
@@ -521,7 +537,9 @@ describe('SyncEngine deletion permutations', () => {
 			oneDriveId: 'tracked-file-id',
 		});
 		mockClient.getDelta.mockResolvedValue({
-			items: [{ id: 'empty-folder-id', deleted: { state: 'deleted' }, folder: { childCount: 0 } } as any],
+			items: [
+				{ id: 'empty-folder-id', deleted: { state: 'deleted' }, folder: { childCount: 0 } } as any,
+			],
 			deltaLink: 'delta-link-next',
 		});
 		mockApp.vault.getRoot.mockReturnValue(tree.root);
@@ -538,10 +556,7 @@ describe('SyncEngine deletion permutations', () => {
 	});
 
 	it('handles nested cloud folder deletes deepest-first so child and parent folders are both removed', async () => {
-		const tree = buildFolderTree(
-			['projects', 'projects/nested'],
-			['projects/nested/spec.md']
-		);
+		const tree = buildFolderTree(['projects', 'projects/nested'], ['projects/nested/spec.md']);
 		stateManager.setLastSyncTime(Date.now());
 		stateManager.setDeltaLink('prev-delta');
 		stateManager.setFolderState('projects-id', 'projects');
@@ -570,11 +585,7 @@ describe('SyncEngine deletion permutations', () => {
 		const deletedPaths = mockApp.fileManager.trashFile.mock.calls
 			.map((call) => call[0].path)
 			.filter(Boolean);
-		expect(deletedPaths).toEqual([
-			'projects/nested/spec.md',
-			'projects/nested',
-			'projects',
-		]);
+		expect(deletedPaths).toEqual(['projects/nested/spec.md', 'projects/nested', 'projects']);
 		expect(tree.getByPath('projects')).toBeNull();
 	});
 
@@ -693,9 +704,14 @@ describe('SyncEngine deletion permutations', () => {
 		]);
 	});
 
-	it.each(['reconcileFromCloud', 'reconcileToCloud'] as const)(
-		'%s leaves tracked state and both sides untouched on cancel',
-		async (reconcile) => {
+	it.each([
+		['reconcileFromCloud', 0],
+		['reconcileFromCloud', 25],
+		['reconcileToCloud', 0],
+		['reconcileToCloud', 25],
+	] as const)(
+		'%s confirms its plan with threshold %i and leaves both sides untouched on cancel',
+		async (reconcile, threshold) => {
 			const fromCloud = reconcile === 'reconcileFromCloud';
 			for (const path of ['notes/keep.md', 'stale.md']) {
 				stateManager.setFileState(path, {
@@ -713,40 +729,48 @@ describe('SyncEngine deletion permutations', () => {
 			stateManager.setLastSyncTime(123);
 			const before = structuredClone(stateManager.prepareForSave());
 
-			const localFiles = [makeTFile('notes/keep.md', 10), makeTFile('local-only.md', 10)];
+			const localFiles = [
+				makeTFile('notes/keep.md', 10),
+				makeTFile('local-only.md', 10),
+				makeTFile('replace.md', 10),
+			];
 			mockApp.vault.getFiles.mockReturnValue(localFiles);
+			const getLocalFile = (path: string) => localFiles.find((file) => file.path === path);
 			mockApp.vault.getAbstractFileByPath.mockImplementation(
-				(path: string) => localFiles.find((file) => file.path === path) ?? null
+				(path: string) => getLocalFile(path) ?? null
 			);
+			// Approved replacements verify that the on-disk file still matches the planned version.
+			mockApp.vault.adapter.stat.mockImplementation(async (path: string) => {
+				const file = getLocalFile(path);
+				return file ? { ...file.stat, type: 'file' } : null;
+			});
 			mockClient.listAllItems.mockResolvedValue([
 				makeRemoteFile('notes/keep.md', { size: 10 }),
 				makeRemoteFile('remote-only.md'),
+				makeRemoteFile('replace.md'),
 			]);
 			const handler = vi.fn().mockResolvedValue('cancel');
-			const engine = new SyncEngine(
-				mockApp as any,
-				mockFileOps as any,
-				mockClient as any,
-				stateManager,
-				conflictResolver,
-				mockEventManager as any,
-				'.obsidian',
-				{
-					remoteRoot: '/remote/root',
-					getLargeDeleteThreshold: () => 1,
-					largeDeleteWarningHandler: handler,
-					getDeviceSyncFilter: () => ({ excludeFolders: ['excluded'] }),
-				}
-			);
+			const engine = createEngine(undefined, {
+				getLargeDeleteThreshold: () => threshold,
+				largeDeleteWarningHandler: handler,
+				getDeviceSyncFilter: () => ({ excludeFolders: ['excluded'] }),
+			});
 
 			await expect(engine[reconcile]()).resolves.toBe('cancelled');
 
-			expect(handler).toHaveBeenCalledWith(
-				expect.objectContaining({
-					localDeleteCount: fromCloud ? 1 : 0,
-					remoteDeleteCount: fromCloud ? 0 : 1,
-				})
-			);
+			expect(handler).toHaveBeenCalledWith({
+				localDeleteCount: fromCloud ? 1 : 0,
+				remoteDeleteCount: fromCloud ? 0 : 1,
+				sampleLocalDeletes: fromCloud ? ['local-only.md'] : [],
+				sampleRemoteDeletes: fromCloud ? [] : ['remote-only.md'],
+				reconcile: {
+					direction: fromCloud ? 'from-cloud' : 'to-cloud',
+					addCount: 1,
+					replaceCount: 1,
+					sampleAdds: [fromCloud ? 'remote-only.md' : 'local-only.md'],
+					sampleReplacements: ['replace.md'],
+				},
+			});
 			expect(stateManager.prepareForSave()).toEqual(before);
 			expect(mockClient.getDelta).not.toHaveBeenCalled();
 			expect(mockEventManager.clearDirtyFiles).not.toHaveBeenCalled();
@@ -764,7 +788,14 @@ describe('SyncEngine deletion permutations', () => {
 			expect(stateManager.getDeltaLink()).toBe('delta-link-next');
 			if (fromCloud) {
 				expect(mockApp.fileManager.trashFile).toHaveBeenCalledWith(localFiles[1]);
-				expect(mockFileOps.downloadFile).toHaveBeenCalled();
+				expect(mockApp.vault.adapter.writeBinary).toHaveBeenCalledWith(
+					'remote-only.md',
+					expect.any(ArrayBuffer)
+				);
+				expect(mockApp.vault.adapter.writeBinary).toHaveBeenCalledWith(
+					'replace.md',
+					expect.any(ArrayBuffer)
+				);
 			} else {
 				expect(mockFileOps.deleteFile).toHaveBeenCalledWith('remote-only.md-id');
 				expect(mockFileOps.uploadFile).toHaveBeenCalled();
@@ -772,8 +803,34 @@ describe('SyncEngine deletion permutations', () => {
 		}
 	);
 
-	it('clears ghost tracked state before reconcile and drops entries not present in the cloud', async () => {
-		const clearFileStatesSpy = vi.spyOn(stateManager, 'clearFileStates');
+	it.each(['reconcileFromCloud', 'reconcileToCloud'] as const)(
+		'%s confirms replacements even when there are no deletes',
+		async (reconcile) => {
+			const local = makeTFile('note.md', 10);
+			mockApp.vault.getFiles.mockReturnValue([local]);
+			mockApp.vault.getAbstractFileByPath.mockReturnValue(local);
+			mockClient.listAllItems.mockResolvedValue([makeRemoteFile('note.md', { size: 20 })]);
+			const handler = vi.fn().mockResolvedValue('cancel');
+			const engine = createEngine(undefined, { largeDeleteWarningHandler: handler });
+
+			await expect(engine[reconcile]()).resolves.toBe('cancelled');
+
+			expect(handler).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({
+					localDeleteCount: 0,
+					remoteDeleteCount: 0,
+					reconcile: expect.objectContaining({
+						replaceCount: 1,
+						sampleReplacements: ['note.md'],
+					}),
+				})
+			);
+			expect(mockFileOps.downloadFile).not.toHaveBeenCalled();
+			expect(mockFileOps.uploadFile).not.toHaveBeenCalled();
+		}
+	);
+
+	it('drops ghost tracked entries after a reconcile with no operations', async () => {
 		stateManager.setFileState('ghost.md', {
 			path: 'ghost.md',
 			localMtime: 1,
@@ -783,7 +840,9 @@ describe('SyncEngine deletion permutations', () => {
 			oneDriveId: 'ghost-id',
 		});
 		const localFile = makeTFile('cloud.md', 10, Date.now());
-		mockClient.listAllItems.mockResolvedValue([makeRemoteFile('cloud.md', { id: 'cloud-id', size: 10 })]);
+		mockClient.listAllItems.mockResolvedValue([
+			makeRemoteFile('cloud.md', { id: 'cloud-id', size: 10 }),
+		]);
 		mockClient.getDelta.mockResolvedValue({ items: [], deltaLink: 'fresh-delta' });
 		mockApp.vault.getFiles.mockReturnValue([localFile]);
 		mockApp.vault.getAbstractFileByPath.mockImplementation((path: string) =>
@@ -792,7 +851,6 @@ describe('SyncEngine deletion permutations', () => {
 
 		await createEngine().reconcileFromCloud();
 
-		expect(clearFileStatesSpy).toHaveBeenCalledTimes(1);
 		expect(stateManager.getFileState('ghost.md')).toBeUndefined();
 		expect(stateManager.getFileState('cloud.md')).toMatchObject({
 			path: 'cloud.md',
@@ -826,7 +884,9 @@ describe('SyncEngine deletion permutations', () => {
 		await createEngine().reconcileFromCloud();
 
 		expect(stateManager.getFileState('keep.md')).toMatchObject({ oneDriveId: 'keep-id' });
-		expect(stateManager.getFileState('downloaded.md')).toMatchObject({ oneDriveId: 'downloaded-id' });
+		expect(stateManager.getFileState('downloaded.md')).toMatchObject({
+			oneDriveId: 'downloaded-id',
+		});
 		expect(stateManager.getFileState('local-only.md')).toBeUndefined();
 		expect(stateManager.getFileState('stale.md')).toBeUndefined();
 	});
@@ -861,7 +921,11 @@ describe('SyncEngine deletion permutations', () => {
 
 		expect(mockApp.vault.rename).toHaveBeenCalledWith(oldFolder, 'notes/new-folder');
 		expect(mockEventManager.markOwnWrites).toHaveBeenCalledWith(
-			expect.arrayContaining(['notes/new-folder', 'notes/old-folder/child.md', 'notes/new-folder/child.md'])
+			expect.arrayContaining([
+				'notes/new-folder',
+				'notes/old-folder/child.md',
+				'notes/new-folder/child.md',
+			])
 		);
 		expect(stateManager.getFolderPathById('folder-move-id')).toBe('notes/new-folder');
 		expect(stateManager.getFileState('notes/old-folder/child.md')).toBeUndefined();

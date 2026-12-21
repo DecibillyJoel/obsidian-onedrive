@@ -9,11 +9,14 @@ permissions:
 
 jobs:
   check-template:
-    if: github.event.action == 'opened'
+    if: >-
+      github.event.action == 'opened' &&
+      github.event.issue.user.login != 'JeffSteinbok' &&
+      github.event.issue.user.login != 'jeffsteinbok-steward-oss[bot]'
     runs-on: ubuntu-latest
     steps:
       - name: Enforce issue template
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const author = context.payload.issue.user.login;
@@ -70,10 +73,13 @@ jobs:
             });
 
   check-logs:
+    if: >-
+      github.event.issue.user.login != 'JeffSteinbok' &&
+      github.event.issue.user.login != 'jeffsteinbok-steward-oss[bot]'
     runs-on: ubuntu-latest
     steps:
       - name: Validate bug report content
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const body = context.payload.issue.body || '';

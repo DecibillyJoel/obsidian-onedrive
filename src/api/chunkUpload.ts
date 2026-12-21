@@ -5,33 +5,21 @@
  * Licensed under Apache 2.0
  */
 
-import { requestUrl } from 'obsidian';
-import { OneDriveUploadSession, OneDriveItem, OneDriveError, RateLimitError } from '../types';
+import { OneDriveUploadSession, OneDriveItem } from '../types';
 import { SYNC_CONFIG, GRAPH_API_ENDPOINT } from '../constants';
 import { logger } from '../utils/logger';
 import { retryWithBackoff } from '../utils/retry';
-import { parseRetryAfterHeader } from '../utils/errors';
+import {
+	extractStatusCode,
+	oneDriveHttpError,
+	requestOneDriveUrl,
+	wrapOneDriveError,
+} from '../utils/errors';
 import { OneDriveClient } from './oneDriveClient';
 
 // How many times a large-file upload may consult the session's
 // nextExpectedRanges to resume after a chunk fails its retries.
 const MAX_SESSION_RESUMES = 3;
-
-/**
- * Build the error for a failed upload HTTP response. 429s become
- * RateLimitError carrying the server's Retry-After hint (Graph sends it
- * in the header, not the body); everything else keeps its status code so
- * retryWithBackoff can classify it.
- */
-function uploadHttpError(
-	prefix: string,
-	response: { status: number; headers: Record<string, string> }
-): OneDriveError {
-	if (response.status === 429) {
-		return new RateLimitError(`${prefix}: HTTP 429`, parseRetryAfterHeader(response.headers));
-	}
-	return new OneDriveError(`${prefix}: HTTP ${response.status}`, undefined, response.status);
-}
 
 /**
  * Calculate optimal chunk size based on file size
@@ -59,7 +47,9 @@ export class ChunkUploader {
 	async uploadFile(
 		filePath: string,
 		content: ArrayBuffer,
-		onProgress?: (uploaded: number, total: number) => void
+		onProgress?: (uploaded: number, total: number) => void,
+		ifMatch?: string | null,
+		itemId?: string
 	): Promise<OneDriveItem> {
 		const fileSize = content.byteLength;
 
@@ -67,11 +57,11 @@ export class ChunkUploader {
 
 		// Use simple upload for small files
 		if (fileSize < SYNC_CONFIG.SMALL_FILE_THRESHOLD) {
-			return this.uploadSmallFile(filePath, content);
+			return this.uploadSmallFile(filePath, content, ifMatch, itemId);
 		}
 
 		// Use chunked upload for large files
-		return this.uploadLargeFile(filePath, content, onProgress);
+		return this.uploadLargeFile(filePath, content, onProgress, ifMatch, itemId);
 	}
 
 	/**
@@ -80,40 +70,48 @@ export class ChunkUploader {
 	 * Graph SDK's .put(), which internally calls Buffer.from() — a Node.js
 	 * built-in that is not available on Android / iOS.
 	 */
-	private async uploadSmallFile(filePath: string, content: ArrayBuffer): Promise<OneDriveItem> {
+	private async uploadSmallFile(
+		filePath: string,
+		content: ArrayBuffer,
+		ifMatch?: string | null,
+		itemId?: string
+	): Promise<OneDriveItem> {
 		logger.debug('Using simple upload for small file');
 
 		try {
-			const apiPath = this.client.buildEndpoint(filePath, 'content');
-			const url = `${GRAPH_API_ENDPOINT}${apiPath}`;
+			const apiPath = itemId
+				? `${this.client.getItemEndpoint(itemId)}/content`
+				: this.client.buildEndpoint(filePath, 'content');
+			const conflictQuery = ifMatch === null ? '?@microsoft.graph.conflictBehavior=fail' : '';
+			const url = `${GRAPH_API_ENDPOINT}${apiPath}${conflictQuery}`;
 
 			return await retryWithBackoff<OneDriveItem>(async () => {
 				// Fetch a fresh token on every attempt so a mid-retry token
 				// refresh is handled transparently.
 				const token = await this.client.getAccessToken();
 
-				const response = await requestUrl({
+				const response = await requestOneDriveUrl({
 					url,
 					method: 'PUT',
 					headers: {
 						Authorization: 'Bearer ' + token,
 						'Content-Type': 'application/octet-stream',
+						...(ifMatch && { 'If-Match': ifMatch }),
+						...(ifMatch === null && { 'If-None-Match': '*' }),
 					},
 					body: content,
 					throw: false,
 				});
 
 				if (response.status < 200 || response.status >= 300) {
-					throw uploadHttpError('Failed to upload file', response);
+					throw oneDriveHttpError(`HTTP ${response.status}`, response);
 				}
 
 				return response.json as OneDriveItem;
 			});
 		} catch (error) {
 			logger.error('Failed to upload small file:', error);
-			throw error instanceof OneDriveError ? error : new OneDriveError(
-				`Failed to upload file: ${error instanceof Error ? error.message : 'Unknown error'}`
-			);
+			throw wrapOneDriveError('Failed to upload file', error);
 		}
 	}
 
@@ -123,7 +121,9 @@ export class ChunkUploader {
 	private async uploadLargeFile(
 		filePath: string,
 		content: ArrayBuffer,
-		onProgress?: (uploaded: number, total: number) => void
+		onProgress?: (uploaded: number, total: number) => void,
+		ifMatch?: string | null,
+		itemId?: string
 	): Promise<OneDriveItem> {
 		const fileSize = content.byteLength;
 		const chunkSize = calculateChunkSize(fileSize);
@@ -131,7 +131,7 @@ export class ChunkUploader {
 		logger.debug('Using chunked upload', { fileSize, chunkSize });
 
 		// Step 1: Create upload session
-		const session = await this.createUploadSession(filePath);
+		const session = await this.createUploadSession(filePath, ifMatch, itemId);
 
 		// Step 2: Upload chunks sequentially (Graph requires in-order ranges).
 		// If a chunk fails after its retries, consult the session's
@@ -150,7 +150,7 @@ export class ChunkUploader {
 			try {
 				result = await this.uploadChunk(session.uploadUrl, chunk, position, end - 1, fileSize);
 			} catch (error) {
-				if (resumesLeft <= 0) {
+				if ([409, 412].includes(extractStatusCode(error) ?? 0) || resumesLeft <= 0) {
 					throw error;
 				}
 				resumesLeft--;
@@ -192,25 +192,32 @@ export class ChunkUploader {
 	/**
 	 * Create an upload session
 	 */
-	private async createUploadSession(filePath: string): Promise<OneDriveUploadSession> {
+	private async createUploadSession(
+		filePath: string,
+		ifMatch?: string | null,
+		itemId?: string
+	): Promise<OneDriveUploadSession> {
 		logger.debug('Creating upload session for:', filePath);
 
 		try {
 			const graphClient = this.client.getClient();
-			const apiPath = this.client.buildEndpoint(filePath, 'createUploadSession');
+			const apiPath = itemId
+				? `${this.client.getItemEndpoint(itemId)}/createUploadSession`
+				: this.client.buildEndpoint(filePath, 'createUploadSession');
 
-			return await retryWithBackoff<OneDriveUploadSession>(() =>
-				graphClient.api(apiPath).post({
+			return await retryWithBackoff<OneDriveUploadSession>(() => {
+				const request = graphClient.api(apiPath);
+				if (ifMatch) request.header('If-Match', ifMatch);
+				if (ifMatch === null) request.header('If-None-Match', '*');
+				return request.post({
 					item: {
-						'@microsoft.graph.conflictBehavior': 'replace',
+						'@microsoft.graph.conflictBehavior': ifMatch === null ? 'fail' : 'replace',
 					},
-				}) as Promise<OneDriveUploadSession>
-			);
+				}) as Promise<OneDriveUploadSession>;
+			});
 		} catch (error) {
 			logger.error('Failed to create upload session:', error);
-			throw new OneDriveError(
-				`Failed to create upload session: ${error instanceof Error ? error.message : 'Unknown error'}`
-			);
+			throw wrapOneDriveError('Failed to create upload session', error);
 		}
 	}
 
@@ -228,7 +235,7 @@ export class ChunkUploader {
 	): Promise<OneDriveItem | null> {
 		try {
 			return await retryWithBackoff(async () => {
-				const response = await requestUrl({
+				const response = await requestOneDriveUrl({
 					url: uploadUrl,
 					method: 'PUT',
 					headers: {
@@ -240,7 +247,7 @@ export class ChunkUploader {
 
 				// 202 = chunk accepted, 201/200 = upload complete
 				if (![200, 201, 202].includes(response.status)) {
-					throw uploadHttpError('Failed to upload chunk', response);
+					throw oneDriveHttpError(`HTTP ${response.status}`, response);
 				}
 
 				// Final chunk — server returns the completed item
@@ -252,9 +259,7 @@ export class ChunkUploader {
 			});
 		} catch (error) {
 			logger.error(`Failed to upload chunk ${start}-${end}:`, error);
-			throw new OneDriveError(
-				`Failed to upload chunk: ${error instanceof Error ? error.message : 'Unknown error'}`
-			);
+			throw wrapOneDriveError('Failed to upload chunk', error);
 		}
 	}
 
@@ -265,7 +270,7 @@ export class ChunkUploader {
 	 */
 	private async getResumePosition(uploadUrl: string): Promise<number | undefined> {
 		try {
-			const response = await requestUrl({
+			const response = await requestOneDriveUrl({
 				url: uploadUrl,
 				method: 'GET',
 				throw: false,
@@ -290,22 +295,20 @@ export class ChunkUploader {
 	 */
 	private async getFinalItem(uploadUrl: string): Promise<OneDriveItem> {
 		try {
-			const response = await requestUrl({
+			const response = await requestOneDriveUrl({
 				url: uploadUrl,
 				method: 'GET',
 				throw: false,
 			});
 
 			if (response.status !== 200) {
-				throw new OneDriveError(`Failed to get final item: HTTP ${response.status}`);
+				throw oneDriveHttpError(`HTTP ${response.status}`, response);
 			}
 
 			return response.json as OneDriveItem;
 		} catch (error) {
 			logger.error('Failed to get final item:', error);
-			throw new OneDriveError(
-				`Failed to get final item: ${error instanceof Error ? error.message : 'Unknown error'}`
-			);
+			throw wrapOneDriveError('Failed to get final item', error);
 		}
 	}
 }

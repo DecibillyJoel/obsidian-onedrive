@@ -5,7 +5,7 @@ export const zhCn = {
 		syncNow: '立即同步',
 		connect: '连接 OneDrive',
 		disconnect: '断开 OneDrive 连接',
-		forceFullSync: '强制完整同步（重新下载全部内容）',
+		forceFullSync: '强制完整同步（重建同步状态）',
 		reconcileFromCloud: '从云端校准（以云端为准恢复）',
 		reconcileToCloud: '强制上传本地到云端（覆盖 OneDrive 中的全部内容）',
 		showConflicts: '显示同步冲突',
@@ -41,7 +41,7 @@ export const zhCn = {
 		tooltipLastSynced: 'OneDrive：上次同步于 {{time}}',
 		tooltipReady: 'OneDrive：可以同步',
 		tooltipSyncing: 'OneDrive：正在同步文件...',
-		tooltipError: 'OneDrive：同步出错。请查看控制台详情。',
+		tooltipError: 'OneDrive：同步出错。如果已启用日志，请查看仓库中的 {{folder}} 文件夹。',
 		tooltipDisconnected: 'OneDrive：未连接，请在设置中连接。',
 		tooltipDefault: 'OneDrive',
 	},
@@ -59,10 +59,18 @@ export const zhCn = {
 			connectSuccess: '已连接到 OneDrive',
 			connectFailed: '连接 OneDrive 失败：{{message}}',
 			disconnectSuccess: '已断开 OneDrive 连接',
-			customClientIdRequired: '工作或学校账户需要自定义客户端 ID。请参阅设置文档以注册您自己的应用程序。',
+			customClientIdRequired:
+				'工作或学校账户需要自定义客户端 ID。请参阅设置文档以注册您自己的应用程序。',
 			tenantIdRequired: '租户账户类型需要租户 ID。',
 			reconnectRequiredIdentityChanged: '账户设置已更改，请重新连接 OneDrive。',
-			accessModeSwitchedToFullAccess: '工作或学校账户不支持应用文件夹模式，访问模式已切换为完全访问。',
+			accessModeSwitchedToFullAccess:
+				'工作或学校账户不支持应用文件夹模式，访问模式已切换为完全访问。',
+			deviceCodeRequestFailed: '无法请求设备代码：{{message}}',
+			deviceCodeAuthenticationFailed: '身份验证失败：{{message}}',
+			authorizationDeclined: '用户拒绝了授权',
+			deviceCodeExpired: '设备代码已过期，请重试。',
+			deviceCodeNetworkErrors: '身份验证期间多次出现网络错误。请检查网络连接后重试。',
+			deviceCodeCancelled: '身份验证已取消',
 			entra: {
 				conditionalAccessBlocked: '您组织的策略阻止了此登录方式。请联系管理员，或尝试其他设备。',
 				appNotAuthorized: '该应用程序尚未在您的组织中获得批准。请让管理员批准该应用注册。',
@@ -76,6 +84,7 @@ export const zhCn = {
 			engineNotInitialized: '同步引擎尚未初始化，请重新连接。',
 			initializing: '同步功能初始化中，请稍后再试。',
 			alreadyInProgress: '同步正在进行',
+			resolveConflictsBeforeAccessModeChange: '请先解决待处理的同步冲突，再更改访问模式。',
 			failed: '同步失败：{{message}}',
 			folderSet: '同步文件夹已设为：{{path}}',
 			folderSetShared: '同步文件夹已设为：{{path}}（共享）',
@@ -94,7 +103,8 @@ export const zhCn = {
 				'OneDrive 同步：已同步 {{syncedCount}} {{fileLabel}}，{{conflictCount}} {{conflictLabel}}需要处理',
 			completedWithDeferred:
 				'OneDrive sync: {{syncedCount}} {{fileLabel}} synced; {{retryCount}} {{retryLabel}} will retry automatically ({{lockedCount}} locked/deferred)',
-			folderChangesFailed: 'OneDrive 同步：有 {{count}} 个文件夹变更未能应用到 OneDrive。请启用调试日志查看详情。',
+			folderChangesFailed:
+				'OneDrive 同步：有 {{count}} 个文件夹变更未能应用到 OneDrive。请启用调试日志查看详情。',
 			engineFailed: 'OneDrive 同步失败：{{message}}',
 		},
 		reconcile: {
@@ -125,11 +135,11 @@ export const zhCn = {
 			engineNotInitialized: '插件更新：同步引擎尚未就绪。',
 			alreadyInProgress: '插件更新：同步正在进行。',
 			ownFolderSkipped: '插件更新：onedrive-sync 插件文件夹未更新。',
-			nothingPulled:
-				'插件更新：未从 OneDrive 拉取任何插件文件。请检查控制台日志以查找下载错误。',
+			nothingPulled: '插件更新：未从 OneDrive 拉取任何插件文件。请检查控制台日志以查找下载错误。',
 			plugin: '个插件',
 			plugins: '个插件',
-			summary: '插件更新：已更新 {{pluginCount}} {{pluginLabel}}（已下载 {{fileCount}} {{fileLabel}}）。',
+			summary:
+				'插件更新：已更新 {{pluginCount}} {{pluginLabel}}（已下载 {{fileCount}} {{fileLabel}}）。',
 			reloaded: '插件更新：已重新加载 {{names}}。',
 			reloadFailed: '插件更新：无法重新加载 {{names}}。',
 			failed: '插件更新失败：{{message}}',
@@ -193,6 +203,7 @@ export const zhCn = {
 		acceptIncoming: '采用传入版本',
 		acceptBoth: '同时保留两个版本',
 		unchangedLines: '... {{count}} 行未变化 ...',
+		resolveError: '无法完成冲突解决。',
 		diffLoadError: '无法加载差异',
 	},
 	largeDeleteModal: {
@@ -334,13 +345,15 @@ export const zhCn = {
 				name: 'Additional folders to sync',
 				desc: 'Advanced, this device only: hidden top-level folders (such as .claude) to sync, one per line. A device that does not list a folder neither uploads nor downloads it. Every file inside is checked on each sync, so keep these folders small or use .syncIgnore.',
 				placeholder: '.claude',
-				rejected: 'Ignored {{folders}}: only hidden top-level folders (starting with ".") other than the config folder can be added here.',
+				rejected:
+					'Ignored {{folders}}: only hidden top-level folders (starting with ".") other than the config folder can be added here.',
 			},
 			excludedFolders: {
 				name: 'Excluded folders',
 				desc: 'This device only. Enter one vault-relative folder per line. Each entry excludes that folder and everything under it. Existing files stay on this device and in OneDrive.',
 				placeholder: 'Attachments/PDFs',
-				rejected: 'Ignored {{folders}}. Use vault-relative folder paths without "." or ".." segments.',
+				rejected:
+					'Ignored {{folders}}. Use vault-relative folder paths without "." or ".." segments.',
 			},
 			allHiddenFiles: {
 				name: '同步所有隐藏文件和文件夹（高级用户）',
@@ -390,12 +403,12 @@ export const zhCn = {
 			},
 			reconcileFromCloud: {
 				name: '从云端校准',
-				desc: '以云端为准，删除 OneDrive 中已不存在的本地文件，并下载本地缺失的文件。Reset Sync Token 未清除本地旧文件时使用。可能删除文件，大量删除前会要求确认。',
+				desc: '以云端为准，删除 OneDrive 中已不存在的本地文件，并下载本地缺失的文件。Reset Sync Token 未清除本地旧文件时使用。执行计划中的更改前需要确认。',
 				button: '从云端校准',
 			},
 			reconcileToCloud: {
 				name: '强制上传本地到云端',
-				desc: '以本地为准，上传与 OneDrive 不同的本地文件，并删除本地已不存在的远程文件。用于从云端损坏或同步失败中恢复。可能删除文件，大量删除前会要求确认。',
+				desc: '以本地为准，上传与 OneDrive 不同的本地文件，并删除本地已不存在的远程文件。用于从云端损坏或同步失败中恢复。执行计划中的更改前需要确认。',
 				button: '强制上传本地到云端',
 			},
 			customClientId: {

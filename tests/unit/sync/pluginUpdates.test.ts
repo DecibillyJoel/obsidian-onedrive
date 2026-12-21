@@ -191,7 +191,10 @@ describe('SyncEngine.pullPluginUpdates', () => {
 		expect(mockClient.listAllItems).toHaveBeenCalledWith(REMOTE_ROOT);
 		expect(mockFileOps.downloadFile).toHaveBeenCalledWith('main-js-id');
 		expect(mockApp.vault.adapter.mkdir).toHaveBeenCalledWith(folderPath);
-		expect(mockApp.vault.adapter.writeBinary).toHaveBeenCalledWith(filePath, expect.any(ArrayBuffer));
+		expect(mockApp.vault.adapter.writeBinary).toHaveBeenCalledWith(
+			filePath,
+			expect.any(ArrayBuffer)
+		);
 		expect(result.downloadedPaths).toEqual([filePath]);
 		expect(result.updated).toEqual(['newplugin']);
 		expect(result.skippedOwnFolder).toBe(false);
@@ -230,7 +233,10 @@ describe('SyncEngine.pullPluginUpdates', () => {
 		const result = await syncEngine.pullPluginUpdates();
 
 		expect(mockFileOps.downloadFile).toHaveBeenCalledWith('alpha-main-id');
-		expect(mockApp.vault.adapter.writeBinary).toHaveBeenCalledWith(filePath, expect.any(ArrayBuffer));
+		expect(mockApp.vault.adapter.writeBinary).toHaveBeenCalledWith(
+			filePath,
+			expect.any(ArrayBuffer)
+		);
 		expect(result.downloadedPaths).toEqual([filePath]);
 		expect(result.updated).toEqual(['alpha']);
 	});
@@ -252,7 +258,10 @@ describe('SyncEngine.pullPluginUpdates', () => {
 		const result = await syncEngine.pullPluginUpdates();
 
 		expect(mockFileOps.downloadFile).toHaveBeenCalledWith('alpha-main-id');
-		expect(mockApp.vault.adapter.writeBinary).toHaveBeenCalledWith(filePath, expect.any(ArrayBuffer));
+		expect(mockApp.vault.adapter.writeBinary).toHaveBeenCalledWith(
+			filePath,
+			expect.any(ArrayBuffer)
+		);
 		expect(result.updated).toEqual(['alpha']);
 	});
 

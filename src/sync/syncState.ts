@@ -2,7 +2,7 @@
  * Sync state tracking and persistence
  */
 
-import { SyncState, FileState, PendingRemoteItem } from '../types';
+import { SyncState, FileState, PendingRemoteItem, ReconcileOperation } from '../types';
 import { isConflictCopyPath, isExternalFileUri, isVaultRelativePath } from '../utils/pathUtils';
 import { logger } from '../utils/logger';
 
@@ -82,8 +82,7 @@ export class SyncStateManager {
 			const originals = paths.filter((path) => !isConflictCopyPath(path));
 			const candidates = (originals.length > 0 ? originals : paths).slice().sort();
 			const indexWinner = this.oneDriveIdToPath.get(oneDriveId);
-			const keeper =
-				indexWinner && candidates.includes(indexWinner) ? indexWinner : candidates[0];
+			const keeper = indexWinner && candidates.includes(indexWinner) ? indexWinner : candidates[0];
 			for (const path of paths) {
 				if (path === keeper) continue;
 				const state = this.state.fileStates.get(path);
@@ -125,7 +124,9 @@ export class SyncStateManager {
 		deltaLinkScoped?: boolean;
 		obsidianDeltaLink?: string;
 		pendingRemoteItems?: SyncState['pendingRemoteItems'];
+		pendingReconcileOperations?: SyncState['pendingReconcileOperations'];
 		deviceSyncScope?: SyncState['deviceSyncScope'];
+		ignoreRulesFingerprint?: string;
 	}): void {
 		if (!data) {
 			this.state = {
@@ -151,10 +152,14 @@ export class SyncStateManager {
 			deltaLink: data.deltaLink,
 			deltaLinkScoped: data.deltaLinkScoped,
 			obsidianDeltaLink: data.obsidianDeltaLink,
-			pendingRemoteItems: data.pendingRemoteItems?.filter((item) =>
-				item.__resolvedVaultPath && isVaultRelativePath(item.__resolvedVaultPath)
+			pendingRemoteItems: data.pendingRemoteItems?.filter(
+				(item) => item.__resolvedVaultPath && isVaultRelativePath(item.__resolvedVaultPath)
+			),
+			pendingReconcileOperations: data.pendingReconcileOperations?.filter(({ path }) =>
+				isVaultRelativePath(path)
 			),
 			deviceSyncScope: data.deviceSyncScope,
+			ignoreRulesFingerprint: data.ignoreRulesFingerprint,
 		};
 		this.rebuildIndexes();
 		this.sanitizeDuplicateRemoteIds();
@@ -180,7 +185,9 @@ export class SyncStateManager {
 		deltaLinkScoped?: boolean;
 		obsidianDeltaLink?: string;
 		pendingRemoteItems?: SyncState['pendingRemoteItems'];
+		pendingReconcileOperations?: SyncState['pendingReconcileOperations'];
 		deviceSyncScope?: SyncState['deviceSyncScope'];
+		ignoreRulesFingerprint?: string;
 	} {
 		return {
 			lastSyncTime: this.state.lastSyncTime,
@@ -190,7 +197,9 @@ export class SyncStateManager {
 			deltaLinkScoped: this.state.deltaLinkScoped,
 			obsidianDeltaLink: this.state.obsidianDeltaLink,
 			pendingRemoteItems: this.state.pendingRemoteItems,
+			pendingReconcileOperations: this.state.pendingReconcileOperations,
 			deviceSyncScope: this.state.deviceSyncScope,
+			ignoreRulesFingerprint: this.state.ignoreRulesFingerprint,
 		};
 	}
 
@@ -202,6 +211,14 @@ export class SyncStateManager {
 		this.state.pendingRemoteItems = items.length ? items : undefined;
 	}
 
+	getPendingReconcileOperations(): readonly ReconcileOperation[] {
+		return this.state.pendingReconcileOperations ?? [];
+	}
+
+	setPendingReconcileOperations(operations: ReconcileOperation[]): void {
+		this.state.pendingReconcileOperations = operations.length ? operations : undefined;
+	}
+
 	/** Previously applied sync scope (undefined if never recorded). */
 	getDeviceSyncScope(): SyncState['deviceSyncScope'] {
 		return this.state.deviceSyncScope;
@@ -209,6 +226,14 @@ export class SyncStateManager {
 
 	setDeviceSyncScope(scope: SyncState['deviceSyncScope']): void {
 		this.state.deviceSyncScope = scope;
+	}
+
+	getIgnoreRulesFingerprint(): string | undefined {
+		return this.state.ignoreRulesFingerprint;
+	}
+
+	setIgnoreRulesFingerprint(fingerprint: string): void {
+		this.state.ignoreRulesFingerprint = fingerprint;
 	}
 
 	/**
@@ -440,20 +465,6 @@ export class SyncStateManager {
 	}
 
 	/**
-	 * Reset for a full re-scan. Clears delta cursors (main + .obsidian),
-	 * fileStates and lastSyncTime so the next sync re-reads everything from
-	 * server and recomputes local↔remote correspondences from scratch.
-	 *
-	 * Note: cleared state means etag/hash checks will not short-circuit, so
-	 * size-match heuristics in the first-sync planner will be used to avoid
-	 * unnecessary re-downloads.
-	 */
-	clearDeltaLink(): void {
-		// Alias for clearState() - kept for backwards compatibility
-		this.clearState();
-	}
-
-	/**
 	 * Clear all state (delta links, file states, folder states, last sync time).
 	 * Use when resetting sync or switching remote paths.
 	 */
@@ -467,11 +478,10 @@ export class SyncStateManager {
 		logger.debug('Sync state cleared');
 	}
 
-	/** Wipe all tracked file states but keep folder states and delta link. */
-	clearFileStates(): void {
-		this.state.fileStates.clear();
-		this.oneDriveIdToPath.clear();
-		logger.debug('Tracked file states cleared');
+	/** Replace tracked files while keeping folder states and delta cursors. */
+	replaceFileStates(fileStates: Map<string, FileState>): void {
+		this.state.fileStates = fileStates;
+		this.rebuildIndexes();
 	}
 
 	/** Wipe all tracked folder states and their path index. */

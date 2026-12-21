@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Node.js 18+ (recommend 20.x)
+- Node.js 24 (the version used in CI)
 - npm
 - Obsidian (for testing)
 
@@ -11,7 +11,7 @@
 ```bash
 git clone https://github.com/DecibillyJoel/obsidian-onedrive.git
 cd obsidian-onedrive
-npm install
+npm ci
 ```
 
 ## Commands
@@ -24,6 +24,7 @@ npm run test:watch   # Tests in watch mode
 npm run test:coverage # Coverage report
 npm run lint         # Linter
 npm run format       # Format code
+npm run format:check # Check formatting
 ```
 
 ## Project Structure
@@ -33,65 +34,65 @@ obsidian-onedrive/
 ├── src/
 │   ├── auth/          # Authentication (Device Code Flow, token storage)
 │   ├── api/           # OneDrive API client (Graph API, chunked upload)
+│   ├── i18n/          # Localization and translations
 │   ├── sync/          # Sync engine (event manager, conflict resolver)
 │   ├── ui/            # User interface (settings, status bar, modals)
 │   ├── utils/         # Utilities (errors, logger, retry, path utils)
 │   ├── constants.ts   # Constants (endpoints, scopes, client ID)
+│   ├── main.ts        # Plugin entry point
 │   └── types.ts       # TypeScript interfaces
 ├── tests/
 │   ├── unit/          # Unit tests
-│   ├── integration/   # Integration tests
 │   └── fixtures/      # Test fixtures
-├── main.ts            # Plugin entry point
 ├── manifest.json      # Plugin manifest
 └── package.json       # Dependencies and scripts
 ```
 
 ## Release Workflows
 
+Releases never push to `main`. Each one has two phases, run from `main`: **prepare** opens a version-bump pull request, and **publish** tags the merged commit and uploads the assets. The `gate` check is the only required check. For a diff that touches only version fields it validates the version files and skips the full test jobs; any other change must pass all of them.
+
 ### Stable Releases
 
-Use the release workflow to create a new stable release:
+1. Prepare the version PR:
 
-```bash
-gh workflow run release.yml -f bump_type=patch   # Bug fixes (1.2.3 → 1.2.4)
-gh workflow run release.yml -f bump_type=minor   # New features (1.2.3 → 1.3.0)
-gh workflow run release.yml -f bump_type=major   # Breaking changes (1.2.3 → 2.0.0)
-```
+   ```bash
+   gh workflow run release.yml --ref main -f phase=prepare -f bump_type=patch   # Bug fixes (1.2.3 → 1.2.4)
+   gh workflow run release.yml --ref main -f phase=prepare -f bump_type=minor   # New features (1.2.3 → 1.3.0)
+   gh workflow run release.yml --ref main -f phase=prepare -f bump_type=major   # Breaking changes (1.2.3 → 2.0.0)
+   ```
 
-The workflow:
-1. Runs tests
-2. Bumps version in `manifest.json`, `package.json`, and `versions.json`
-3. Commits and tags on `main`
-4. Builds and creates a GitHub release
+   The workflow bumps the version in `manifest.json`, `package.json`, `package-lock.json`, and `versions.json` on a `release/<version>` branch and opens a PR with `GITHUB_TOKEN`. That requires the repository setting **Allow GitHub Actions to create and approve pull requests**. A PR opened this way does not start its `pull_request` checks by itself: the workflow dispatches CI on the branch, and if the PR still shows no checks, click **Approve workflows to run** on it. If PR creation fails, open the PR from the already-created branch; do not rerun **prepare**.
 
-**Never create releases manually** with `gh release create` — always use the workflow.
+2. Wait for `gate` to pass, then squash-merge the PR normally. Do not bypass protection.
+
+3. Publish from `main` once the checks on the merge commit have finished:
+
+   ```bash
+   gh workflow run release.yml --ref main -f phase=publish
+   ```
+
+   The workflow verifies that `main` is the merge of the `release/<version>` PR and that every check on it succeeded. It then builds and attests `main.js`, `manifest.json`, and `styles.css`, tags the merged commit, and creates the release. It does not rerun the tests.
+
+The version bump also sets `manifest-beta.json` to the new stable version if the existing beta's base version is at or below it. For example, a stable `2.3.0` advances `2.3.0-beta.1` to `2.3.0`. A `2.2.1` hotfix preserves `2.3.0-beta.1` so BRAT testers stay on the newer beta line.
+
+Obsidian reads `manifest.json` from `main`, so it can see the new version between the merge and the publish step. Publish promptly after the merge.
+
+If **publish** fails before the tag is pushed, fix the cause and run it again. If it fails after the tag is pushed but before the release exists, create the release from the tag with `gh release create "$VERSION" --verify-tag --generate-notes main.js manifest.json styles.css` after downloading the assets from the failed run's build, or delete the tag and run **publish** again.
 
 ### Beta Pre-Releases (BRAT)
 
-Use the prerelease workflow for beta testing via [BRAT](https://github.com/TfTHacker/obsidian42-brat):
+Betas follow the same two phases through `prerelease.yml`, and always build `main`:
 
 ```bash
-gh workflow run prerelease.yml -f bump_type=patch-beta   # 1.2.3 → 1.2.4-beta.0
-gh workflow run prerelease.yml -f bump_type=minor-beta   # 1.2.3 → 1.3.0-beta.0
-gh workflow run prerelease.yml -f bump_type=major-beta   # 1.2.3 → 2.0.0-beta.0
+gh workflow run prerelease.yml --ref main -f phase=prepare -f bump_type=patch-beta   # 1.2.3 → 1.2.4-beta.0
+gh workflow run prerelease.yml --ref main -f phase=prepare -f bump_type=minor-beta   # 1.2.3 → 1.3.0-beta.0
+gh workflow run prerelease.yml --ref main -f phase=prepare -f bump_type=major-beta   # 1.2.3 → 2.0.0-beta.0
+# merge the PR once gate passes, then:
+gh workflow run prerelease.yml --ref main -f phase=publish
 ```
 
-**Key feature:** You can trigger a prerelease from any branch:
-- From `main`: Builds and releases current main code
-- From a feature branch: Builds from that branch's code, but commits `manifest-beta.json` to `main`
-
-This allows testing unmerged PR code via BRAT without polluting PR branches with version bumps.
-
-The workflow:
-1. Checks out `main`
-2. Merges the triggering branch (if not main) for the build
-3. Bumps `manifest-beta.json` version
-4. Commits only `manifest-beta.json` to `main`
-5. Builds artifacts from merged code
-6. Creates a GitHub pre-release
-
-If there's a merge conflict, the workflow fails with a clear error — resolve the conflict first.
+The prepare phase changes only `manifest-beta.json`. The publish phase ships the beta manifest as `manifest.json` in the prerelease assets for BRAT. To test a feature branch with BRAT, merge it to `main` first.
 
 ### Version Files
 

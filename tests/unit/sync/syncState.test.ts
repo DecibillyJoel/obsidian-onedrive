@@ -10,9 +10,7 @@ vi.mock('../../../src/utils/logger', () => ({
 }));
 
 import { SyncStateManager } from '../../../src/sync/syncState';
-import type { FileState
-
- } from '../../../src/types';
+import type { FileState } from '../../../src/types';
 
 function makeFileState(path: string, overrides: Partial<FileState> = {}): FileState {
 	return {
@@ -33,7 +31,7 @@ describe('SyncStateManager', () => {
 		stateManager = new SyncStateManager();
 	});
 
-	it('clearFileStates clears file states while preserving folder state and sync metadata', () => {
+	it('replaceFileStates rebuilds file indexes while preserving folder state and sync metadata', () => {
 		stateManager.setLastSyncTime(123456);
 		stateManager.setDeltaLink('main-delta');
 		stateManager.setObsidianDeltaLink('obsidian-delta');
@@ -42,9 +40,12 @@ describe('SyncStateManager', () => {
 		stateManager.setFolderState('folder-1', 'notes');
 		stateManager.setFolderState('folder-2', 'archive');
 
-		stateManager.clearFileStates();
+		const replacement = makeFileState('new.md');
+		stateManager.replaceFileStates(new Map([[replacement.path, replacement]]));
 
-		expect(stateManager.getTrackedPaths()).toEqual([]);
+		expect(stateManager.getTrackedPaths()).toEqual(['new.md']);
+		expect(stateManager.getPathByOneDriveId('new.md-id')).toBe('new.md');
+		expect(stateManager.getPathByOneDriveId('notes/one.md-id')).toBeUndefined();
 		expect(stateManager.getFileState('notes/one.md')).toBeUndefined();
 		expect(stateManager.getFileState('notes/two.md')).toBeUndefined();
 		expect(stateManager.getFolderPathById('folder-1')).toBe('notes');
@@ -126,7 +127,10 @@ describe('SyncStateManager', () => {
 		});
 
 		it('should get path by OneDrive ID', () => {
-			stateManager.setFileState('test.md', makeFileState('test.md', { oneDriveId: 'drive-id-123' }));
+			stateManager.setFileState(
+				'test.md',
+				makeFileState('test.md', { oneDriveId: 'drive-id-123' })
+			);
 
 			expect(stateManager.getPathByOneDriveId('drive-id-123')).toBe('test.md');
 			expect(stateManager.getPathByOneDriveId('unknown-id')).toBeUndefined();
@@ -156,13 +160,6 @@ describe('SyncStateManager', () => {
 
 			expect(stateManager.getDeltaLink()).toBe('delta-123');
 			expect(stateManager.getObsidianDeltaLink()).toBe('obsidian-delta-456');
-		});
-
-		it('should clear delta link', () => {
-			stateManager.setDeltaLink('delta-123');
-			stateManager.clearDeltaLink();
-
-			expect(stateManager.getDeltaLink()).toBeUndefined();
 		});
 
 		it('should clear all state and reset to initial values', () => {
@@ -263,7 +260,10 @@ describe('SyncStateManager', () => {
 			stateManager.setDeviceSyncScope({ includeHiddenFolders: ['.claude'], excludeFolders: [] });
 			const restored = new SyncStateManager();
 			restored.loadState(stateManager.prepareForSave());
-			expect(restored.getDeviceSyncScope()).toEqual({ includeHiddenFolders: ['.claude'], excludeFolders: [] });
+			expect(restored.getDeviceSyncScope()).toEqual({
+				includeHiddenFolders: ['.claude'],
+				excludeFolders: [],
+			});
 		});
 
 		it('should load state from persisted format', () => {
@@ -271,9 +271,7 @@ describe('SyncStateManager', () => {
 				lastSyncTime: 999999,
 				deltaLink: 'restored-delta',
 				obsidianDeltaLink: 'restored-obs-delta',
-				fileStates: [
-					['restored.md', makeFileState('restored.md')] as [string, FileState],
-				],
+				fileStates: [['restored.md', makeFileState('restored.md')] as [string, FileState]],
 			};
 
 			stateManager.loadState(persisted);

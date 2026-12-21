@@ -41,7 +41,7 @@ import { TokenStorage } from './tokenStorage';
 import { DeviceCodeFlowClient } from './deviceCodeFlow';
 import { SYNC_CONFIG } from '../constants';
 import { logger } from '../utils/logger';
-import { AuthenticationError } from '../types';
+import { AuthenticationError, OneDriveError } from '../types';
 
 /**
  * Custom auth provider that manages token lifecycle
@@ -56,7 +56,8 @@ export class OneDriveAuthProvider implements AuthenticationProvider {
 	constructor(
 		private tokenStorage: TokenStorage,
 		private deviceCodeClient: DeviceCodeFlowClient,
-		private onAuthRequired?: () => Promise<void>
+		private onAuthRequired?: () => Promise<void>,
+		private isCurrent: () => boolean = () => true
 	) {}
 
 	/**
@@ -65,7 +66,7 @@ export class OneDriveAuthProvider implements AuthenticationProvider {
 	 */
 	async getAccessToken(): Promise<string> {
 		// Check if we have tokens
-		if (!this.tokenStorage.hasTokens()) {
+		if (!this.isCurrent() || !this.tokenStorage.hasTokens()) {
 			logger.error('No tokens available');
 			throw new AuthenticationError('Not authenticated. Please connect to OneDrive in settings.');
 		}
@@ -84,7 +85,7 @@ export class OneDriveAuthProvider implements AuthenticationProvider {
 		}
 
 		const accessToken = this.tokenStorage.getAccessToken();
-		if (!accessToken) {
+		if (!this.isCurrent() || !accessToken) {
 			throw new AuthenticationError('Failed to get access token');
 		}
 
@@ -103,6 +104,9 @@ export class OneDriveAuthProvider implements AuthenticationProvider {
 
 		try {
 			const tokenResponse = await this.deviceCodeClient.refreshToken(refreshToken);
+			if (!this.isCurrent()) {
+				throw new AuthenticationError('Authentication changed during token refresh');
+			}
 
 			// Store new tokens
 			this.tokenStorage.setTokens(
@@ -115,7 +119,18 @@ export class OneDriveAuthProvider implements AuthenticationProvider {
 		} catch (error) {
 			logger.error('Failed to refresh access token:', error);
 
-			// Trigger re-authentication if available
+			// Only an explicit OAuth rejection warrants interrupting the user.
+			// Leave credentials untouched on transport, throttling and server errors.
+			if (
+				!this.isCurrent() ||
+				!(error instanceof OneDriveError) ||
+				(error.statusCode !== 400 && error.statusCode !== 401) ||
+				!['invalid_grant', 'interaction_required', 'expired_token', 'token_expired'].includes(
+					error.code ?? ''
+				)
+			) {
+				throw error;
+			}
 			if (this.onAuthRequired) {
 				await this.onAuthRequired();
 			}

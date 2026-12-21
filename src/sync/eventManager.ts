@@ -10,7 +10,11 @@ import { LocalChange, LocalChangeType } from '../types';
 import { SyncStateManager } from './syncState';
 import { logger } from '../utils/logger';
 import { SYNC_CONFIG } from '../constants';
-import { isInHiddenTopLevelFolder, isVaultRelativePath, shouldSyncVaultPath } from '../utils/pathUtils';
+import {
+	isInHiddenTopLevelFolder,
+	isVaultRelativePath,
+	shouldSyncVaultPath,
+} from '../utils/pathUtils';
 
 import { timerApi } from '../utils/timerApi';
 
@@ -19,7 +23,7 @@ import { timerApi } from '../utils/timerApi';
  */
 export class EventManager {
 	private eventRefs: EventRef[] = [];
-	private throttleTimer?: number;
+	private pendingFileChangeSync?: { timer: number; startedAt: number };
 	private syncTimer?: number;
 	private isSyncing = false;
 	// Set when a vault change arrives while a sync is running, so a follow-up
@@ -64,7 +68,8 @@ export class EventManager {
 		private app: App,
 		private onSyncTriggered: () => Promise<void>,
 		private stateManager: SyncStateManager,
-		private shouldSyncPath: (path: string) => boolean = (path) => shouldSyncVaultPath(path, false, false, app.vault.configDir),
+		private shouldSyncPath: (path: string) => boolean = (path) =>
+			shouldSyncVaultPath(path, false, false, app.vault.configDir),
 		syncOnFileChange = true,
 		fileChangeSyncDelayMs: number = SYNC_CONFIG.EVENT_THROTTLE_MS
 	) {
@@ -138,6 +143,10 @@ export class EventManager {
 	 */
 	setSyncOnFileChange(enabled: boolean): void {
 		this.syncOnFileChange = enabled;
+		if (!enabled) {
+			this.cancelPendingFileChangeSync();
+			this.syncRequestedDuringSync = false;
+		}
 	}
 
 	/**
@@ -146,7 +155,11 @@ export class EventManager {
 	 * into one sync once the user pauses for this long.
 	 */
 	setFileChangeSyncDelay(delayMs: number): void {
+		if (delayMs === this.fileChangeSyncDelayMs) return;
 		this.fileChangeSyncDelayMs = delayMs;
+		if (this.pendingFileChangeSync) {
+			this.armFileChangeSync(this.pendingFileChangeSync.startedAt);
+		}
 	}
 
 	/**
@@ -224,8 +237,11 @@ export class EventManager {
 	 */
 	requeueChanges(changes: LocalChange[]): void {
 		for (const change of changes) {
-			if (!isVaultRelativePath(change.path) ||
-				(change.oldPath !== undefined && !isVaultRelativePath(change.oldPath))) continue;
+			if (
+				!isVaultRelativePath(change.path) ||
+				(change.oldPath !== undefined && !isVaultRelativePath(change.oldPath))
+			)
+				continue;
 			if (!this.getQueuedPath(change.path)) {
 				this.queueChange(change);
 			}
@@ -407,13 +423,24 @@ export class EventManager {
 			return;
 		}
 
-		if (this.throttleTimer !== undefined) {
-			timerApi.clearTimeout(this.throttleTimer);
-		}
+		this.armFileChangeSync(Date.now());
+	}
 
-		this.throttleTimer = timerApi.setTimeout(() => {
+	private armFileChangeSync(startedAt: number): void {
+		this.cancelPendingFileChangeSync();
+		const remainingMs = Math.max(0, this.fileChangeSyncDelayMs - (Date.now() - startedAt));
+		const timer = timerApi.setTimeout(() => {
+			this.pendingFileChangeSync = undefined;
 			void this.executeSync();
-		}, this.fileChangeSyncDelayMs);
+		}, remainingMs);
+		this.pendingFileChangeSync = { timer, startedAt };
+	}
+
+	private cancelPendingFileChangeSync(): void {
+		if (this.pendingFileChangeSync) {
+			timerApi.clearTimeout(this.pendingFileChangeSync.timer);
+			this.pendingFileChangeSync = undefined;
+		}
 	}
 
 	/**
@@ -453,12 +480,10 @@ export class EventManager {
 	stopListening(): void {
 		logger.info('Stopping event listeners');
 
+		this.syncRequestedDuringSync = false;
 		this.stopPeriodicSync();
 
-		if (this.throttleTimer !== undefined) {
-			timerApi.clearTimeout(this.throttleTimer);
-			this.throttleTimer = undefined;
-		}
+		this.cancelPendingFileChangeSync();
 
 		this.eventRefs.forEach((ref) => {
 			this.app.vault.offref(ref);
