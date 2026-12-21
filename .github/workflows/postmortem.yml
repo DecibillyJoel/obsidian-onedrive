@@ -40,6 +40,8 @@ jobs:
     steps:
       - name: Open postmortem issue
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
         with:
           github-token: ${{ github.token }}
           script: |
@@ -49,7 +51,7 @@ jobs:
             // ---- Resolve the target PR (event payload or dispatch input) ----
             let pr;
             if (context.eventName === 'workflow_dispatch') {
-              const num = parseInt('${{ inputs.pr_number }}', 10);
+              const num = parseInt(process.env.PR_NUMBER || '', 10);
               const { data } = await github.rest.pulls.get({ owner, repo, pull_number: num });
               pr = data;
               pr.labels = data.labels || [];

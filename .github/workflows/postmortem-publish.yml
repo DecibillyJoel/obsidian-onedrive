@@ -45,6 +45,8 @@ jobs:
     steps:
       - name: Mirror writeup to tracking issue
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
         with:
           github-token: ${{ secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
           script: |
@@ -54,7 +56,7 @@ jobs:
             // ---- Resolve the hardening PR (event payload or dispatch input) ----
             let pr;
             if (context.eventName === 'workflow_dispatch') {
-              const num = parseInt('${{ inputs.pr_number }}', 10);
+              const num = parseInt(process.env.PR_NUMBER || '', 10);
               ({ data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: num }));
             } else {
               pr = context.payload.pull_request;

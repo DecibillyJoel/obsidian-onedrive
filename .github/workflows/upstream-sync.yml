@@ -16,4 +16,3 @@ jobs:
     with:
       tag: ${{ inputs.tag || '' }}
       force: ${{ inputs.force || false }}
-    secrets: inherit
