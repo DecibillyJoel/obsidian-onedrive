@@ -12,7 +12,7 @@ concurrency: { group: "upstream-sync", cancel-in-progress: false }
 
 jobs:
   sync:
-    uses: "DecibillyJoel/fork-ops/.github/workflows/sync-release.yml@v1"
+    uses: "DecibillyJoel/fork-ops/.github/workflows/sync-release.yml@233d3f55fa1a62641a61d552459e89c874bcc26c" # main
     with:
       tag: ${{ inputs.tag || '' }}
       force: ${{ inputs.force || false }}
