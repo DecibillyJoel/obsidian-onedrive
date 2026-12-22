@@ -7,11 +7,14 @@ on:
       tag: { description: "Upstream release tag to merge (blank = newest release)", required: false, type: "string" }
       force: { description: "Publish over an existing release for the same base", required: false, type: "boolean", default: false }
 
-permissions: { contents: "write", issues: "write" }
+permissions: {}
 concurrency: { group: "upstream-sync", cancel-in-progress: false }
 
 jobs:
   sync:
+    permissions:
+      contents: write
+      issues: write
     uses: "DecibillyJoel/fork-ops/.github/workflows/sync-release.yml@5a894c9f7dd917cd67a290187abf4afd972e4b49" # v2
     with:
       tag: ${{ inputs.tag || '' }}
