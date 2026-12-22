@@ -20,8 +20,6 @@ name: Publish Postmortem Writeup
 # API (never checks out PR head code), so the elevated-trust context is safe.
 
 on:
-  pull_request_target:
-    types: [opened, edited, reopened, synchronize]
   workflow_dispatch:
     inputs:
       pr_number:
