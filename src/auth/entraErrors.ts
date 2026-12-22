@@ -5,16 +5,16 @@
 
 import { t } from '../i18n';
 
-const CONDITIONAL_ACCESS_CODES = ['AADSTS53003'];
-const APP_NOT_AUTHORIZED_CODES = ['AADSTS700016', 'AADSTS65001', 'AADSTS90094'];
-const ACCOUNT_TYPE_MISMATCH_CODES = ['AADSTS50020', 'AADSTS90072'];
+const CONDITIONAL_ACCESS_PATTERNS = [/\bAADSTS53003\b/];
+const APP_NOT_AUTHORIZED_PATTERNS = [/\bAADSTS700016\b/, /\bAADSTS65001\b/, /\bAADSTS90094\b/];
+const ACCOUNT_TYPE_MISMATCH_PATTERNS = [/\bAADSTS50020\b/, /\bAADSTS90072\b/];
 
 // Match on a whole code only. A bare substring test would let a longer code
 // that shares a prefix (AADSTS530032 vs AADSTS53003) be reported as an
 // unrelated cause — and because a match aborts polling, that misdiagnosis is
 // fatal rather than cosmetic.
-function includesAnyCode(text: string, codes: string[]): boolean {
-	return codes.some((code) => new RegExp(`\\b${code}\\b`).test(text));
+function matchesAnyCode(text: string, patterns: RegExp[]): boolean {
+	return patterns.some((pattern) => pattern.test(text));
 }
 
 /**
@@ -30,13 +30,13 @@ export function mapEntraAuthError(
 	// endpoint can also surface it as the error code itself — search both.
 	const text = `${errorCode || ''} ${errorDescription || ''}`;
 
-	if (includesAnyCode(text, CONDITIONAL_ACCESS_CODES)) {
+	if (matchesAnyCode(text, CONDITIONAL_ACCESS_PATTERNS)) {
 		return t('notices.auth.entra.conditionalAccessBlocked');
 	}
-	if (includesAnyCode(text, APP_NOT_AUTHORIZED_CODES)) {
+	if (matchesAnyCode(text, APP_NOT_AUTHORIZED_PATTERNS)) {
 		return t('notices.auth.entra.appNotAuthorized');
 	}
-	if (includesAnyCode(text, ACCOUNT_TYPE_MISMATCH_CODES)) {
+	if (matchesAnyCode(text, ACCOUNT_TYPE_MISMATCH_PATTERNS)) {
 		return t('notices.auth.entra.accountTypeMismatch');
 	}
 

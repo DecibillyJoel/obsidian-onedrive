@@ -131,10 +131,6 @@ function buildConfigPath(configDir: string, ...segments: string[]): string {
 	return joinPath(normalizeConfigDir(configDir), ...segments);
 }
 
-function escapeRegExp(value: string): string {
-	return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 function getSyncableObsidianAppSettings(configDir: string): Set<string> {
 	return new Set([
 		buildConfigPath(configDir, 'app.json'),
@@ -335,30 +331,53 @@ export async function listAdapterTree(
 	return { files: Array.from(files), folders: Array.from(folders) };
 }
 
+function installedPluginFilePath(path: string, configDir: string): string | undefined {
+	const prefix = `${normalizeConfigDir(configDir)}/plugins/`;
+	if (!path.startsWith(prefix)) {
+		return undefined;
+	}
+	const rest = path.slice(prefix.length);
+	const slash = rest.indexOf('/');
+	if (slash <= 0) {
+		return undefined;
+	}
+	return rest.slice(slash + 1);
+}
+
 function isInstalledPluginManifestPath(path: string, configDir: string): boolean {
-	const normalizedConfigDir = escapeRegExp(normalizeConfigDir(configDir));
-	return new RegExp(`^${normalizedConfigDir}/plugins/[^/]+/manifest\\.json$`).test(path);
+	return installedPluginFilePath(path, configDir) === 'manifest.json';
 }
 
 function isInstalledPluginBinaryPath(path: string, configDir: string): boolean {
-	const normalizedConfigDir = escapeRegExp(normalizeConfigDir(configDir));
-	return new RegExp(`^${normalizedConfigDir}/plugins/[^/]+/(main\\.js|styles\\.css)$`).test(path);
+	const file = installedPluginFilePath(path, configDir);
+	return file === 'main.js' || file === 'styles.css';
 }
 
 function isInstalledPluginDataPath(path: string, configDir: string): boolean {
-	const normalizedConfigDir = escapeRegExp(normalizeConfigDir(configDir));
-	return new RegExp(`^${normalizedConfigDir}/plugins/[^/]+/data\\.json$`).test(path);
+	return installedPluginFilePath(path, configDir) === 'data.json';
 }
 
 function isCssSnippetPath(path: string, configDir: string): boolean {
-	const normalizedConfigDir = escapeRegExp(normalizeConfigDir(configDir));
-	// Match the snippets folder itself or any .css file directly inside it (no subdirectories)
-	return new RegExp(`^${normalizedConfigDir}/snippets(/[^/]+\\.css)?$`).test(path);
+	const snippetsDir = `${normalizeConfigDir(configDir)}/snippets`;
+	if (path === snippetsDir) {
+		return true;
+	}
+	const prefix = `${snippetsDir}/`;
+	if (!path.startsWith(prefix)) {
+		return false;
+	}
+	// Only .css files directly inside the snippets folder (no subdirectories)
+	const file = path.slice(prefix.length);
+	return file.length > 4 && !file.includes('/') && file.endsWith('.css');
 }
 
-function getWorkspaceStatePattern(configDir: string): RegExp {
-	const normalizedConfigDir = escapeRegExp(normalizeConfigDir(configDir));
-	return new RegExp(`^${normalizedConfigDir}/workspace(-[^/]+)?\\.json$`);
+function isWorkspaceStatePath(path: string, configDir: string): boolean {
+	const prefix = `${normalizeConfigDir(configDir)}/workspace`;
+	if (!path.startsWith(prefix) || !path.endsWith('.json')) {
+		return false;
+	}
+	const middle = path.slice(prefix.length, -'.json'.length);
+	return middle === '' || (middle.startsWith('-') && middle.length > 1 && !middle.includes('/'));
 }
 
 /**
@@ -629,7 +648,7 @@ export function shouldSyncVaultPath(
 	}
 
 	// Never sync Obsidian's per-device workspace state.
-	if (getWorkspaceStatePattern(normalizedConfigDir).test(normalized)) {
+	if (isWorkspaceStatePath(normalized, normalizedConfigDir)) {
 		return false;
 	}
 
