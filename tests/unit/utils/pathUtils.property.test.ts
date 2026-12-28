@@ -13,7 +13,7 @@ describe('pathUtils properties', () => {
 				const vaultPath = `/${filePath}`;
 				const oneDrivePath = toOneDrivePath(vaultPath, root);
 				return toVaultPath(oneDrivePath, root) === normalizePath(vaultPath);
-			}),
+			})
 		);
 	});
 });
