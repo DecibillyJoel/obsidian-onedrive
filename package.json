@@ -1,16 +1,8 @@
 {
 	"name": "onedrive-sync",
-	"version": "2.3.1-fork.1",
+	"version": "2.3.2-fork.1",
 	"description": "Sync your vault with OneDrive using a personal, work, or school account.",
 	"main": "main.js",
-	"repository": {
-		"type": "git",
-		"url": "git+https://github.com/DecibillyJoel/obsidian-onedrive.git"
-	},
-	"homepage": "https://github.com/DecibillyJoel/obsidian-onedrive",
-	"bugs": {
-		"url": "https://github.com/DecibillyJoel/obsidian-onedrive/issues"
-	},
 	"scripts": {
 		"dev": "node esbuild.config.mjs",
 		"build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
@@ -40,22 +32,30 @@
 		"@vitest/coverage-v8": "^5.1.2",
 		"@vitest/ui": "^5.1.2",
 		"esbuild": "^0.28.2",
-		"eslint": "^10.16.0",
+		"eslint": "^10.17.0",
 		"eslint-plugin-obsidian-compat": "file:eslint-plugin-obsidian-compat",
 		"eslint-plugin-obsidianmd": "^0.6.0",
-		"fast-check": "^5.0.1",
 		"globals": "^17.15.0",
 		"obsidian": "1.16.0",
-		"prettier": "^3.10.2",
+		"prettier": "^3.10.3",
 		"tslib": "^2.6.2",
 		"typescript": "^6.0.3",
-		"typescript-eslint": "^8.75.0",
-		"vitest": "^5.1.2"
+		"typescript-eslint": "^8.76.0",
+		"vitest": "^5.1.2",
+		"fast-check": "^5.0.1"
 	},
 	"dependencies": {
 		"@microsoft/microsoft-graph-client": "^3.1.0",
 		"diff": "^9.0.0",
-		"ignore": "^7.0.17"
+		"ignore": "^7.0.18"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/DecibillyJoel/obsidian-onedrive.git"
+	},
+	"homepage": "https://github.com/DecibillyJoel/obsidian-onedrive",
+	"bugs": {
+		"url": "https://github.com/DecibillyJoel/obsidian-onedrive/issues"
 	},
 	"overrides": {
 		"minimatch": "^11.0.10"
