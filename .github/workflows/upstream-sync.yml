@@ -30,6 +30,7 @@ jobs:
       startsWith(github.event.pull_request.head.ref, 'upstream-sync/')
     permissions:
       contents: write
+      pull-requests: write
     uses: "DecibillyJoel/fork-ops/.github/workflows/sync-release.yml@f0948533dfabf64694510ae81902859b92b799bd" # v3
     with:
       publish: true
