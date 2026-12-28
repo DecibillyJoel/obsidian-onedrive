@@ -2202,10 +2202,15 @@ describe('SyncEngine', () => {
 		stateManager.setLastSyncTime(Date.now());
 		mockApp.vault.adapter.read.mockResolvedValue(pattern);
 		mockClient.getDelta.mockResolvedValue({
-			items: [makeRemoteFile(path, { id: 'remote-id' })],
+			items: [
+				makeRemoteFile(path, {
+					id: 'remote-id',
+					lastModifiedDateTime: new Date(3_000).toISOString(),
+				}),
+			],
 			deltaLink: 'delta-link-2',
 		});
-		mockApp.vault.getAbstractFileByPath.mockReturnValue(makeTFile(path, 10, Date.now()));
+		mockApp.vault.getAbstractFileByPath.mockReturnValue(makeTFile(path, 10, 2_000));
 
 		await syncEngine.performSync();
 
