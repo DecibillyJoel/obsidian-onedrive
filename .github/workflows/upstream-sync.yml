@@ -6,16 +6,30 @@ on:
     inputs:
       tag: { description: "Upstream release tag to merge (blank = newest release)", required: false, type: "string" }
       force: { description: "Publish over an existing release for the same base", required: false, type: "boolean", default: false }
+  pull_request:
+    types: [closed]
 
 permissions: {}
 concurrency: { group: "upstream-sync", cancel-in-progress: false }
 
 jobs:
   sync:
+    if: github.event_name != 'pull_request'
     permissions:
       contents: write
-      issues: write
-    uses: "DecibillyJoel/fork-ops/.github/workflows/sync-release.yml@5a894c9f7dd917cd67a290187abf4afd972e4b49" # v2
+      pull-requests: write
+    uses: "DecibillyJoel/fork-ops/.github/workflows/sync-release.yml@f0948533dfabf64694510ae81902859b92b799bd" # v3
     with:
       tag: ${{ inputs.tag || '' }}
       force: ${{ inputs.force || false }}
+
+  publish:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      startsWith(github.event.pull_request.head.ref, 'upstream-sync/')
+    permissions:
+      contents: write
+    uses: "DecibillyJoel/fork-ops/.github/workflows/sync-release.yml@f0948533dfabf64694510ae81902859b92b799bd" # v3
+    with:
+      publish: true
